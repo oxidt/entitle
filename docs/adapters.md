@@ -216,6 +216,8 @@ Docker builds work): `Client::new(api_key, test_mode)` (or `with_base_url`, used
   `subscriptionNotification` → subscriptionsv2; `oneTimeProductNotification` →
   product purchase; `voidedPurchaseNotification` → mark `Refunded`/`Revoked`;
   `testNotification` → empty snapshots. Check `packageName`.
+- A refund without revoke keeps access, as in Play itself: Google lists only revoked
+  orders and chargebacks as voided purchases, so the purchase just stays active.
 - `fetch_purchases(purchase_token)`: `purchases.subscriptionsv2.get`, falling
   back to the one-time product purchase API. OAuth via the service account JSON
   (scope `androidpublisher`).
