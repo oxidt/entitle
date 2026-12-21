@@ -251,6 +251,34 @@ async fn refunds_and_disputes_revoke() {
 }
 
 #[tokio::test]
+async fn refunds_and_disputes_of_an_earlier_period_keep_the_current_one() {
+    let period_start = t("2026-01-01T00:00:00Z").timestamp_millis();
+    let period_end = t("2026-02-01T00:00:00Z").timestamp_millis();
+    for (body, revoked) in [
+        (
+            include_bytes!("fixtures/refund_created.json").as_slice(),
+            PurchaseStatus::Refunded,
+        ),
+        (
+            include_bytes!("fixtures/dispute_created.json").as_slice(),
+            PurchaseStatus::Revoked,
+        ),
+    ] {
+        for (paid_until, expected) in [
+            (period_start, PurchaseStatus::Active),
+            (period_end, revoked),
+        ] {
+            let mut e: serde_json::Value = serde_json::from_slice(body).unwrap();
+            e["object"]["subscription"]["status"] = "active".into();
+            e["object"]["transaction"]["period_end"] = paid_until.into();
+            let s = one(&serde_json::to_vec(&e).unwrap()).await;
+            assert_eq!(s.status, expected);
+            assert_eq!(s.auto_renew, expected == PurchaseStatus::Active);
+        }
+    }
+}
+
+#[tokio::test]
 async fn partial_refunds_do_not_revoke() {
     let full: serde_json::Value =
         serde_json::from_slice(include_bytes!("fixtures/refund_created_onetime.json")).unwrap();

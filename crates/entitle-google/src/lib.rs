@@ -345,8 +345,9 @@ impl GoogleAdapter {
         Ok(vec![snapshot])
     }
 
-    /// A voided purchase: the fetched state, marked refunded. A quantity-based partial
-    /// refund leaves the purchase (and access) as it is.
+    /// A voided purchase: the fetched state, marked refunded unless the voided order paid
+    /// for an earlier subscription period. A quantity-based partial refund leaves the
+    /// purchase (and access) as it is.
     async fn voided_snapshots(
         &self,
         credentials: &GoogleCredentials,
@@ -362,7 +363,17 @@ impl GoogleAdapter {
                 let sub: SubscriptionV2 = self
                     .api_get(credentials, &format!("subscriptionsv2/tokens/{token}"))
                     .await?;
-                subscription_snapshot(token, &sub, as_of)?
+                let snapshot = subscription_snapshot(token, &sub, as_of)?;
+                // Every renewal has its own order id. Without the latest paid one there is
+                // nothing to compare with: the purchase counts as refunded.
+                let paid_order =
+                    latest_item(&sub).and_then(|i| i.latest_successful_order_id.as_ref());
+                if let (Some(paid), Some(order)) = (paid_order, &voided.order_id)
+                    && paid != order
+                {
+                    return Ok(snapshot.into_iter().collect());
+                }
+                snapshot
             }
             PRODUCT_TYPE_ONE_TIME => {
                 let product: ProductV2 = self
@@ -508,6 +519,7 @@ struct TokenNotification {
 #[serde(rename_all = "camelCase")]
 struct VoidedNotification {
     purchase_token: String,
+    order_id: Option<String>,
     product_type: i32,
     /// `1` full refund, `2` quantity-based partial refund. Absent = full.
     refund_type: Option<i32>,
@@ -611,18 +623,18 @@ struct PurchaseStateContext {
     purchase_state: Option<String>,
 }
 
+/// Bundles are not supported: the line item that runs longest describes the purchase.
+fn latest_item(sub: &SubscriptionV2) -> Option<&SubscriptionLineItem> {
+    sub.line_items.iter().max_by_key(|i| i.expiry_time)
+}
+
 /// Maps a subscriptionsv2 resource. `None` for pending purchases (not paid yet).
 fn subscription_snapshot(
     token: &str,
     sub: &SubscriptionV2,
     as_of: DateTime<Utc>,
 ) -> Result<Option<PurchaseSnapshot>, AdapterError> {
-    // Bundles are not supported: the line item that runs longest describes the purchase.
-    let item = sub
-        .line_items
-        .iter()
-        .max_by_key(|i| i.expiry_time)
-        .ok_or_else(|| malformed("subscription without line items"))?;
+    let item = latest_item(sub).ok_or_else(|| malformed("subscription without line items"))?;
     let expires_at = item.expiry_time;
     let renewing = item
         .auto_renewing_plan

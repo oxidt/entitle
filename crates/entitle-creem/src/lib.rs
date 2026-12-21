@@ -2,6 +2,8 @@
 //!
 //! Wraps the `oxidt-creem` client. The contract is described in `docs/adapters.md`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use entitle_core::adapter::CREEM_CUSTOMER_METADATA_KEY;
@@ -27,6 +29,8 @@ pub const PAST_DUE_GRACE_PERIOD: TimeDelta = TimeDelta::days(7);
 pub struct CreemAdapter {
     /// Overrides the Creem API base (including `/v1`) for both modes.
     base_url: Option<String>,
+    /// For the calls `oxidt-creem` does not cover.
+    http: reqwest::Client,
 }
 
 impl CreemAdapter {
@@ -38,6 +42,7 @@ impl CreemAdapter {
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         CreemAdapter {
             base_url: Some(base_url.into()),
+            ..Self::default()
         }
     }
 
@@ -72,11 +77,86 @@ impl CreemAdapter {
             Expandable::Object(mut s) => {
                 s.current_period_start_date = fetched.current_period_start_date;
                 s.current_period_end_date = fetched.current_period_end_date;
+                s.last_transaction_id = s.last_transaction_id.or(fetched.last_transaction_id);
                 s.metadata = s.metadata.or(fetched.metadata);
                 s
             }
             Expandable::Id(_) => fetched,
         })
+    }
+
+    /// `GET /transactions…`, which `oxidt-creem` does not wrap.
+    async fn get_transactions<T: DeserializeOwned>(
+        &self,
+        credentials: &CreemCredentials,
+        path: &str,
+        param: &str,
+        id: &str,
+    ) -> Result<T, AdapterError> {
+        let base_url = match &self.base_url {
+            Some(base_url) => base_url,
+            None if credentials.test_mode => "https://test-api.creem.io/v1",
+            None => "https://api.creem.io/v1",
+        };
+        let response = self
+            .http
+            .get(format!("{base_url}/{path}"))
+            .query(&[(param, id)])
+            .header("x-api-key", &credentials.api_key)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| map_error(oxidt_creem::Error::Transport(e)))?;
+        if !response.status().is_success() {
+            return Err(map_error(oxidt_creem::Error::Api(
+                response.status().as_u16(),
+            )));
+        }
+        response
+            .json()
+            .await
+            .map_err(|_| map_error(oxidt_creem::Error::Response))
+    }
+
+    async fn transaction(
+        &self,
+        credentials: &CreemCredentials,
+        id: &str,
+    ) -> Result<Transaction, AdapterError> {
+        self.get_transactions(credentials, "transactions", "transaction_id", id)
+            .await
+    }
+
+    /// `Refunded` or `Revoked` if the order was refunded or charged back. The order itself
+    /// stays `paid`, and its `transaction` is nullable: then its charges are searched.
+    async fn order_revocation(
+        &self,
+        credentials: &CreemCredentials,
+        order: &oxidt_creem::Order,
+    ) -> Result<Option<PurchaseStatus>, AdapterError> {
+        if let Some(id) = &order.transaction {
+            return Ok(self.transaction(credentials, id).await?.revocation());
+        }
+        let found: Transactions = self
+            .get_transactions(credentials, "transactions/search", "order_id", &order.id)
+            .await?;
+        Ok(found.items.iter().find_map(Transaction::revocation))
+    }
+
+    /// `Refunded` or `Revoked` if the subscription's current period was refunded or
+    /// charged back, which its own status does not tell.
+    async fn subscription_revocation(
+        &self,
+        credentials: &CreemCredentials,
+        subscription: &Subscription,
+    ) -> Result<Option<PurchaseStatus>, AdapterError> {
+        let Some(id) = &subscription.last_transaction_id else {
+            return Ok(None);
+        };
+        let transaction = self.transaction(credentials, id).await?;
+        Ok(transaction
+            .revocation()
+            .filter(|_| !transaction.ended_before(subscription)))
     }
 }
 
@@ -105,8 +185,13 @@ impl StoreAdapter for CreemAdapter {
                 subscription,
                 metadata,
                 status,
+                charge,
             }) => {
                 let subscription = self.resolve(credentials, subscription).await?;
+                // A refund or dispute of an earlier period leaves the current one paid.
+                let status = status.filter(|_| {
+                    !charge.is_some_and(|transaction| transaction.ended_before(&subscription))
+                });
                 vec![subscription_snapshot(
                     &subscription,
                     status,
@@ -146,13 +231,16 @@ impl StoreAdapter for CreemAdapter {
         let environment = environment(credentials);
         let as_of = Utc::now();
         if id.starts_with("sub_") {
-            let subscription = self
+            let subscription: Subscription = self
                 .client(credentials)?
                 .subscription(id)
                 .await
-                .map_err(map_error)?;
-            let snapshot =
-                subscription_snapshot(&subscription.into(), None, None, environment, as_of)?;
+                .map_err(map_error)?
+                .into();
+            let status = self
+                .subscription_revocation(credentials, &subscription)
+                .await?;
+            let snapshot = subscription_snapshot(&subscription, status, None, environment, as_of)?;
             return Ok(vec![snapshot]);
         }
         if !id.starts_with("ch_") {
@@ -171,6 +259,10 @@ impl StoreAdapter for CreemAdapter {
             let Some(order) = checkout.order else {
                 return Ok(Vec::new());
             };
+            if order.status.as_deref() != Some("paid") {
+                return Ok(Vec::new());
+            }
+            let revocation = self.order_revocation(credentials, &order).await?;
             let mut order = Order::from(order);
             if order.currency.is_none() {
                 order.currency = checkout
@@ -184,7 +276,7 @@ impl StoreAdapter for CreemAdapter {
                 &order,
                 customer.as_ref().map(customer_id),
                 checkout.metadata.as_ref(),
-                None,
+                revocation,
                 environment,
                 as_of,
             )
@@ -194,9 +286,12 @@ impl StoreAdapter for CreemAdapter {
         let subscription = self
             .resolve(credentials, expandable_subscription(subscription))
             .await?;
+        let status = self
+            .subscription_revocation(credentials, &subscription)
+            .await?;
         let snapshot = subscription_snapshot(
             &subscription,
-            None,
+            status,
             checkout.metadata.as_ref(),
             environment,
             as_of,
@@ -365,16 +460,25 @@ struct Checkout {
     metadata: Option<Metadata>,
 }
 
-/// The charge a refund refers to.
+/// A charge: the one a refund or dispute refers to, or `GET /transactions`.
 #[derive(Debug, Deserialize)]
 struct Transaction {
-    /// `refunded`, `partialRefund`, …
+    /// `paid`, `refunded`, `partialRefund`, `chargedBack`, …
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     amount_paid: Option<i64>,
     #[serde(default)]
     refunded_amount: Option<i64>,
+    /// End of the subscription period it paid for, in Unix milliseconds.
+    #[serde(default)]
+    period_end: Option<i64>,
+}
+
+/// `GET /transactions/search`.
+#[derive(Debug, Deserialize)]
+struct Transactions {
+    items: Vec<Transaction>,
 }
 
 impl Transaction {
@@ -384,6 +488,24 @@ impl Transaction {
                 (self.refunded_amount, self.amount_paid),
                 (Some(refunded), Some(paid)) if refunded < paid
             )
+    }
+
+    /// The access this charge no longer pays for. A partial refund changes nothing.
+    fn revocation(&self) -> Option<PurchaseStatus> {
+        match self.status.as_deref()? {
+            "refunded" if !self.partially_refunded() => Some(PurchaseStatus::Refunded),
+            // The API reference says `chargedBack`, webhook samples `chargeback`.
+            "chargedBack" | "chargeback" => Some(PurchaseStatus::Revoked),
+            _ => None,
+        }
+    }
+
+    /// Whether it paid for a period before the subscription's current one.
+    fn ended_before(&self, subscription: &Subscription) -> bool {
+        self.period_end
+            .and_then(DateTime::from_timestamp_millis)
+            .zip(subscription.current_period_start_date)
+            .is_some_and(|(end, current_start)| end <= current_start)
     }
 }
 
@@ -483,6 +605,8 @@ enum Purchase {
         /// Checkout metadata, for when the subscription carries none.
         metadata: Option<Metadata>,
         status: Option<PurchaseStatus>,
+        /// The refunded or disputed charge.
+        charge: Option<Transaction>,
     },
     Order {
         order: Order,
@@ -517,6 +641,7 @@ fn purchase(event: &Event) -> Result<Option<Purchase>, AdapterError> {
                     subscription,
                     metadata: checkout.metadata,
                     status,
+                    charge: None,
                 }));
             }
             Ok(checkout.order.map(|order| Purchase::Order {
@@ -542,6 +667,7 @@ fn purchase(event: &Event) -> Result<Option<Purchase>, AdapterError> {
             subscription: Expandable::Object(object(event)?),
             metadata: None,
             status,
+            charge: None,
         })),
         T::RefundCreated | T::DisputeCreated => {
             let charge: Charge = object(event)?;
@@ -560,6 +686,7 @@ fn purchase(event: &Event) -> Result<Option<Purchase>, AdapterError> {
                     subscription,
                     metadata,
                     status,
+                    charge: charge.transaction,
                 }));
             }
             let order = charge.order.ok_or_else(|| {

@@ -386,6 +386,54 @@ async fn voided_notification_marks_refunded() {
 }
 
 #[tokio::test]
+async fn voided_order_of_an_earlier_period_keeps_the_current_one() {
+    let s = void_earlier_order(fixture("sub_active.json")).await;
+    assert_eq!(s.status, PurchaseStatus::Active);
+    assert!(s.auto_renew);
+    assert_eq!(s.store_transaction_id, "GPA.1111-2222-3333-44444..2");
+
+    // Without the latest paid order the voided one may be it.
+    let mut unknown = fixture("sub_active.json");
+    let item = unknown["lineItems"][0].as_object_mut().unwrap();
+    item.remove("latestSuccessfulOrderId").unwrap();
+    let s = void_earlier_order(unknown).await;
+    assert_eq!(s.status, PurchaseStatus::Refunded);
+}
+
+/// The snapshot after `..1` was voided, `subscription` being the purchase's state.
+async fn void_earlier_order(subscription: Value) -> PurchaseSnapshot {
+    let (server, adapter) = setup().await;
+    let url = format!("{API}/subscriptionsv2/tokens/sub-active-token");
+    mock_get(&server, &url, 200, subscription).await;
+    let data = json!({
+        "version": "1.0",
+        "packageName": "com.example.app",
+        "eventTimeMillis": "1788256800123",
+        "voidedPurchaseNotification": {
+            "purchaseToken": "sub-active-token",
+            "orderId": "GPA.1111-2222-3333-44444..1",
+            "productType": 1,
+            "refundType": 1
+        }
+    });
+    let body = json!({
+        "message": {"data": STANDARD.encode(data.to_string()), "messageId": "55555555555"},
+        "subscription": "projects/example/subscriptions/play-rtdn"
+    });
+    let parsed = adapter
+        .parse_notification(
+            &credentials(),
+            &push(body.to_string().as_bytes(), Some(&oidc_token(claims()))),
+        )
+        .await
+        .unwrap();
+    let [s] = parsed.snapshots.as_slice() else {
+        panic!("{:?}", parsed.snapshots)
+    };
+    s.clone()
+}
+
+#[tokio::test]
 async fn partially_voided_purchase_is_not_revoked() {
     // No purchase mocks: a partial refund must not even look the purchase up.
     let (_server, adapter) = setup().await;

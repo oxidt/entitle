@@ -11,6 +11,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const API_KEY: &str = "creem_test_key";
 const CUSTOMER: &str = "7f0c3a52-4f0e-4b8e-9c4a-2f1d8a7e6b10";
 const SUB: &str = "sub_6pC2lNB6joCRQIZ1aMrTpi";
+const TRAN: &str = "tran_5yMaWzAl3jxuGJMCOrYWwk";
 const CUST: &str = "cust_1OcIK1GEuVvXZwD19tjq2z";
 
 macro_rules! fixture {
@@ -58,6 +59,35 @@ async fn mount_get(server: &MockServer, route: &str, param: &str, id: &str, body
         .await;
 }
 
+/// The charge `id`, as `GET /transactions` returns it.
+async fn mount_transaction(server: &MockServer, id: &str, status: &str, refunded: Option<i64>) {
+    let body = json!({
+        "id": id,
+        "object": "transaction",
+        "amount": 999,
+        "amount_paid": 1209,
+        "currency": "EUR",
+        "status": status,
+        "refunded_amount": refunded,
+        "period_end": t("2026-02-01T00:00:00Z").timestamp_millis(),
+        "mode": "test",
+    });
+    mount_get(server, "/v1/transactions", "transaction_id", id, body).await;
+}
+
+/// The charges of an order whose `transaction` is missing (as in the checkout fixture).
+async fn mount_order_transactions(server: &MockServer, items: Value) {
+    let body = json!({"items": items, "pagination": {"total_records": 1}});
+    mount_get(
+        server,
+        "/v1/transactions/search",
+        "order_id",
+        "ord_2Ld8f9wQnVx3kPz7yRt1Ab",
+        body,
+    )
+    .await;
+}
+
 async fn fetch_one(server: &MockServer, id: &str) -> PurchaseSnapshot {
     let mut snapshots = adapter(server)
         .fetch_purchases(&credentials(), id)
@@ -72,6 +102,7 @@ async fn fetch_subscription_by_id() {
     let server = MockServer::start().await;
     let body = fixture!("api_subscription");
     mount_get(&server, "/v1/subscriptions", "subscription_id", SUB, body).await;
+    mount_transaction(&server, TRAN, "paid", None).await;
     let before = Utc::now();
     let s = fetch_one(&server, SUB).await;
     assert!(s.as_of >= before);
@@ -104,11 +135,79 @@ async fn fetch_subscription_checkout() {
     let body = fixture!("api_checkout");
     let id = "ch_4l0N34kxo16AhRKUHFUuXr";
     mount_get(&server, "/v1/checkouts", "checkout_id", id, body).await;
+    mount_transaction(&server, TRAN, "paid", None).await;
     let s = fetch_one(&server, id).await;
     assert_eq!(s.original_transaction_id, SUB);
     assert_eq!(s.kind, PurchaseKind::Subscription);
     assert_eq!(s.price, eur(999));
     assert_eq!(s.customer_ref, Some(customer()));
+}
+
+/// (transaction status, refunded amount, expected status) of a store object that itself
+/// still says `paid` or `active`.
+const CHARGES: [(&str, Option<i64>, PurchaseStatus); 5] = [
+    ("refunded", Some(1209), PurchaseStatus::Refunded),
+    ("chargedBack", Some(1209), PurchaseStatus::Revoked),
+    ("chargeback", Some(1209), PurchaseStatus::Revoked),
+    ("partialRefund", Some(500), PurchaseStatus::Active),
+    ("paid", None, PurchaseStatus::Active),
+];
+
+#[tokio::test]
+async fn syncing_a_refunded_one_time_checkout_does_not_restore_it() {
+    let id = "ch_7bQm2Xc9LpR4tZs1VwYe3N";
+    for (status, refunded, expected) in CHARGES {
+        let server = MockServer::start().await;
+        let mut body = one_time_checkout();
+        body["order"]["transaction"] = "tran_onetime".into();
+        mount_get(&server, "/v1/checkouts", "checkout_id", id, body).await;
+        mount_transaction(&server, "tran_onetime", status, refunded).await;
+        assert_eq!(fetch_one(&server, id).await.status, expected, "{status}");
+
+        // The order does not name its transaction.
+        let server = MockServer::start().await;
+        let body = one_time_checkout();
+        mount_get(&server, "/v1/checkouts", "checkout_id", id, body).await;
+        let charge = json!({"status": status, "amount_paid": 1209, "refunded_amount": refunded});
+        mount_order_transactions(&server, json!([{"status": "declined"}, charge])).await;
+        assert_eq!(fetch_one(&server, id).await.status, expected, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn syncing_a_refunded_subscription_does_not_restore_it() {
+    let checkout = "ch_4l0N34kxo16AhRKUHFUuXr";
+    for (status, refunded, expected) in CHARGES {
+        let server = MockServer::start().await;
+        let body = fixture!("api_subscription");
+        mount_get(&server, "/v1/subscriptions", "subscription_id", SUB, body).await;
+        mount_transaction(&server, TRAN, status, refunded).await;
+        assert_eq!(fetch_one(&server, SUB).await.status, expected, "{status}");
+
+        let server = MockServer::start().await;
+        let body = fixture!("api_checkout");
+        mount_get(&server, "/v1/checkouts", "checkout_id", checkout, body).await;
+        mount_transaction(&server, TRAN, status, refunded).await;
+        let s = fetch_one(&server, checkout).await;
+        assert_eq!(s.status, expected, "{status}");
+    }
+}
+
+/// Without the charge's state a sync must fail, not grant.
+#[tokio::test]
+async fn a_failing_transaction_lookup_fails_the_sync() {
+    let server = MockServer::start().await;
+    let body = fixture!("api_subscription");
+    mount_get(&server, "/v1/subscriptions", "subscription_id", SUB, body).await;
+    Mock::given(path("/v1/transactions"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let err = adapter(&server)
+        .fetch_purchases(&credentials(), SUB)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdapterError::Upstream(_)), "{err:?}");
 }
 
 /// The checkout as `checkout.completed` carries it; the API returns the same object.
@@ -128,6 +227,7 @@ async fn fetch_one_time_checkout_matches_the_webhook() {
         one_time_checkout(),
     )
     .await;
+    mount_order_transactions(&server, json!([{"status": "paid"}])).await;
     let s = fetch_one(&server, id).await;
     assert_eq!(
         s,
@@ -159,6 +259,7 @@ async fn one_time_checkout_without_order_currency_uses_the_product_currency() {
     let mut body = one_time_checkout();
     body["order"].as_object_mut().unwrap().remove("currency");
     mount_get(&server, "/v1/checkouts", "checkout_id", id, body).await;
+    mount_order_transactions(&server, json!([])).await;
     assert_eq!(fetch_one(&server, id).await.price, eur(4999));
 }
 

@@ -213,14 +213,26 @@ impl StoreAdapter for AppleAdapter {
         if matches!(purchase_kind(&tx), Err(AdapterError::Unsupported(_))) {
             return Ok(empty);
         }
+        // REVOKE: a Family Sharing entitlement was withdrawn, not refunded.
+        let revoked = payload.notification_type == Some(NotificationTypeV2::Revoke);
+        let as_of = required(payload.signed_date, "signedDate")?;
+        // A period that is already over was refunded while the subscription goes on: the
+        // transaction does not describe the current period.
+        if !revoked
+            && tx.revocation_date.is_some()
+            && tx.expires_date.is_some_and(|end| end <= as_of)
+            && matches!(
+                data.status,
+                Some(Status::Active | Status::BillingGracePeriod)
+            )
+        {
+            return Ok(empty);
+        }
         let renewal = data
             .signed_renewal_info
             .map(|s| verifier.verify_and_decode_renewal_info(&s))
             .transpose()
             .map_err(verify_error)?;
-        let as_of = required(payload.signed_date, "signedDate")?;
-        // REVOKE: a Family Sharing entitlement was withdrawn, not refunded.
-        let revoked = payload.notification_type == Some(NotificationTypeV2::Revoke);
         let snapshot = snapshot(tx, renewal.as_ref(), data.status.as_ref(), as_of, revoked)?;
         Ok(ParsedNotification {
             event_id,

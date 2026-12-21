@@ -10,6 +10,7 @@ async-trait.workspace = true
 chrono.workspace = true
 entitle-core.workspace = true
 oxidt-creem = { git = "https://github.com/oxidt/oxidt-kit", rev = "b2e462619b6b5afe8dd72a3f14a16efde1156f47", version = "0.1.0" }
+reqwest.workspace = true
 secrecy = "0.10.3"
 serde.workspace = true
 serde_json.workspace = true

@@ -139,6 +139,12 @@ outgoing `refund` event): Creem `refund.created` with `transaction.status =
 partialRefund` or `transaction.refunded_amount < transaction.amount_paid`;
 Google `voidedPurchaseNotification.refundType = 2` (quantity-based partial).
 
+Neither does a refund or dispute of an earlier subscription period while the current one
+is paid: Apple `REFUND` with status 1 or 4 for a transaction whose `expiresDate` has
+passed (no snapshot), Google a voided `orderId` other than `latestSuccessfulOrderId`,
+Creem a transaction whose `period_end` is not after the subscription's
+`current_period_start_date` (both: the subscription's current state).
+
 `auto_renew` should mirror the store's flag; `Cancelled` implies `auto_renew = false`.
 
 ## Per store
@@ -158,7 +164,11 @@ Docker builds work): `Client::new(api_key, test_mode)` (or `with_base_url`, used
   `refund.created`, `dispute.created`. Unrelated events (`credits.*`) → empty
   `snapshots`. `test_mode` → `Environment::Sandbox`.
 - `fetch_purchases(id)`: `sub_…` → subscription, `ch_…` → checkout session
-  (its subscription or one-time order, mapped like `checkout.completed`).
+  (its subscription or one-time order, mapped like `checkout.completed`). Then
+  `GET /transactions` for the charge behind it (`GET /transactions/search` by order id
+  when the order names no transaction): a refunded or disputed order stays `paid`
+  and a disputed subscription `active`, so only the transaction's status (`refunded`,
+  `chargedBack`) tells. Without that check a sync would undo the refund.
 - `create_checkout`: `product_id`, `success_url`, `metadata` + always
   `entitle_customer_id = request.customer`. Use the customer id as `request_id` too.
 - `portal_url(store_customer_id)`: billing portal link for `cust_…`.

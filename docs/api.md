@@ -733,7 +733,7 @@ Event `type`s:
 | `uncancellation` | auto-renew turned back on |
 | `expiration` | the subscription expired |
 | `billing_issue` | entered grace period / billing retry |
-| `refund` | refunded or revoked (see `purchase.status`). Partial refunds keep access and send no event |
+| `refund` | refunded or revoked (see `purchase.status`). Partial refunds and refunds of an earlier subscription period keep access and send no event |
 | `product_change` | the subscription switched product |
 | `transfer` | a restore moved the purchase to another customer |
 

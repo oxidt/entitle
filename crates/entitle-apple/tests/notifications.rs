@@ -170,6 +170,32 @@ async fn refund_is_refunded() {
     assert_eq!(s.status, PurchaseStatus::Refunded);
 }
 
+/// Apple's status covers the subscription, the transaction only the refunded period
+/// (here until 1769904000000).
+#[tokio::test]
+async fn refund_of_an_earlier_period_keeps_the_current_one() {
+    let (during, after) = (1768435200000i64, 1770000000000i64);
+    for (signed_date, status, ignored) in [
+        (after, 1, true),
+        (after, 4, true),
+        (after, 2, false),
+        (after, 5, false),
+        // The refunded period is the current one, whatever the status says.
+        (during, 1, false),
+        (during, 5, false),
+    ] {
+        let mut refund = fixture!("refund");
+        refund["signedDate"] = signed_date.into();
+        refund["data"]["status"] = status.into();
+        let parsed = parse(refund).await;
+        let case = format!("signed {signed_date}, status {status}");
+        assert_eq!(parsed.snapshots.is_empty(), ignored, "{case}");
+        for s in parsed.snapshots {
+            assert_eq!(s.status, PurchaseStatus::Refunded, "{case}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn refund_reversed_is_active_again() {
     let s = parse_one(fixture!("refund_reversed")).await;
