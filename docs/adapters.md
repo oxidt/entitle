@@ -169,6 +169,8 @@ Docker builds work): `Client::new(api_key, test_mode)` (or `with_base_url`, used
   when the order names no transaction): a refunded or disputed order stays `paid`
   and a disputed subscription `active`, so only the transaction's status (`refunded`,
   `chargedBack`) tells. Without that check a sync would undo the refund.
+- Notifications are not checked that way. The server ignores Creem notifications that would
+  lift a refund or dispute, until one reports a later period (`keeps_revocation`).
 - `create_checkout`: `product_id`, `success_url`, `metadata` + always
   `entitle_customer_id = request.customer`. Use the customer id as `request_id` too.
 - `portal_url(store_customer_id)`: billing portal link for `cust_…`.

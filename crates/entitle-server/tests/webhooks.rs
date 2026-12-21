@@ -689,3 +689,74 @@ async fn concurrent_first_notifications_for_one_purchase_are_serialized(db: PgPo
     let info = app.customer_secret("alice").await;
     assert_eq!(info["purchases"][0]["store_transaction_id"], "1001");
 }
+
+/// Creem keeps reporting a disputed subscription as active or cancelling.
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn creem_notifications_lift_a_revocation_only_with_a_new_period(db: PgPool) {
+    let app = TestApp::new(db).await;
+    with_endpoint(&app).await;
+    let alice = cid(&app.customer("alice").await);
+    let now = Utc::now();
+    let end = now + Duration::days(20);
+    let state = |status, minutes_ago, expires_at| {
+        let mut s = sub(
+            Store::Creem,
+            "prod_pro",
+            now - Duration::days(10),
+            Some(expires_at),
+        );
+        s.customer_ref = Some(alice);
+        s.status = status;
+        s.auto_renew = status == PurchaseStatus::Active;
+        s.as_of = now - Duration::minutes(minutes_ago);
+        s
+    };
+    use PurchaseStatus::*;
+
+    for (id, snapshot, access) in [
+        ("paid", state(Active, 60, end), true),
+        ("disputed", state(Revoked, 50, end), false),
+        ("scheduled_cancel", state(Cancelled, 40, end), false),
+        // Must not become a stepping stone back to `active`.
+        ("paused", state(Paused, 30, end), false),
+        ("update", state(Active, 20, end), false),
+        ("renewed", state(Active, 10, end + Duration::days(30)), true),
+        (
+            "refunded",
+            state(Refunded, 5, end + Duration::days(30)),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            app.notify("creem", id, vec![snapshot]).await,
+            StatusCode::OK
+        );
+        let info = app.customer("alice").await;
+        assert_eq!(info["entitlements"]["pro"].is_object(), access, "{id}");
+    }
+    let sent = events(&app).await;
+    assert_eq!(
+        sent.iter().filter(|e| *e == "refund").count(),
+        2,
+        "{sent:?}"
+    );
+
+    // A sync asked Creem for the charge: a dispute that was won restores access.
+    let mut won = state(Active, 0, end + Duration::days(30));
+    won.as_of = Utc::now();
+    app.fakes
+        .creem
+        .fetch
+        .lock()
+        .unwrap()
+        .insert("sub_1".into(), vec![won]);
+    let (status, info) = app
+        .sdk(
+            Method::POST,
+            "/customers/alice/sync",
+            Some(json!({"store": "creem", "id": "sub_1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert!(info["entitlements"]["pro"].is_object(), "{info}");
+}

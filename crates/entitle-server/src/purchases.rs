@@ -186,7 +186,10 @@ pub async fn apply_snapshot(
         Ownership::Assign(c) => Some(c),
         Ownership::Transfer { to, .. } => Some(to),
     };
-    let stale = old_state.as_ref().is_some_and(|old| old.as_of > new.as_of);
+    let stale = old_state.as_ref().is_some_and(|old| {
+        old.as_of > new.as_of
+            || (matches!(source, Source::Notification) && keeps_revocation(old, new))
+    });
     if stale && ownership == Ownership::Keep {
         // Log the row id, not the transaction id: for Google that is the purchase token.
         tracing::debug!(
@@ -244,6 +247,17 @@ pub async fn apply_snapshot(
         outbox::enqueue(conn, project, event, owner, &current, from, now).await?;
     }
     Ok(())
+}
+
+/// Whether `new` leaves a refund or dispute standing. After one, Creem still sends the
+/// subscription as `active` or `scheduled_cancel` (e.g. when the customer cancels), so its
+/// notifications count only once a later period is paid. A sync checks the charge itself
+/// and can lift the revocation. Apple and Google report reversals in their state.
+fn keeps_revocation(old: &PurchaseSnapshot, new: &PurchaseSnapshot) -> bool {
+    new.store == Store::Creem
+        && old.status.is_revoked()
+        && !new.status.is_revoked()
+        && new.expires_at <= old.expires_at
 }
 
 /// Postgres `timestamptz` keeps microseconds: compare and store what will be read back,
