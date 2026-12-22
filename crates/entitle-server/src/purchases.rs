@@ -4,8 +4,8 @@
 use chrono::{DateTime, SubsecRound, Utc};
 use entitle_core::identity::{Claim, Ownership, resolve_owner};
 use entitle_core::{
-    CustomerId, EntitlementMapping, EventType, Money, Product, ProjectId, PurchaseSnapshot, Store,
-    diff_events,
+    CustomerId, EntitlementMapping, EventType, Money, Product, ProjectId, PurchaseSnapshot,
+    PurchaseStatus, Store, diff_events,
 };
 use sqlx::{FromRow, PgConnection};
 use uuid::Uuid;
@@ -114,10 +114,28 @@ pub struct TransferRefused;
 /// Who is submitting a snapshot.
 #[derive(Debug, Clone, Copy)]
 pub enum Source {
-    /// Store notification: link via the snapshot's `customer_ref` if unowned.
+    /// Store notification, or the server's own check of a lapsed subscription: link via the snapshot's `customer_ref` if unowned.
     Notification,
     /// The customer restored / synced it from their device.
     Restore(CustomerId),
+}
+
+/// Serializes writers of one purchase until the transaction ends. `FOR UPDATE` cannot
+/// lock a row that does not exist yet: this covers the first sighting of a purchase too
+/// (concurrent webhooks / restores).
+pub async fn lock(
+    conn: &mut PgConnection,
+    project: ProjectId,
+    store: Store,
+    original_transaction_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "purchase:{project}:{store}:{original_transaction_id}"
+        ))
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Applies one snapshot inside the caller's transaction:
@@ -133,15 +151,7 @@ pub async fn apply_snapshot(
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     let new = &to_micros(new);
-    // `FOR UPDATE` below cannot lock a row that does not exist yet: serialize the
-    // first sighting of a purchase too (concurrent webhooks / restores).
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!(
-            "purchase:{project}:{}:{}",
-            new.store, new.original_transaction_id
-        ))
-        .execute(&mut *conn)
-        .await?;
+    lock(conn, project, new.store, &new.original_transaction_id).await?;
     let existing: Option<PurchaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PURCHASE_COLUMNS} FROM purchases
          WHERE project_id = $1 AND store = $2 AND original_transaction_id = $3
@@ -187,7 +197,7 @@ pub async fn apply_snapshot(
         Ownership::Transfer { to, .. } => Some(to),
     };
     let stale = old_state.as_ref().is_some_and(|old| {
-        old.as_of > new.as_of
+        (old.as_of > new.as_of && !late_refund(old, new, source))
             || (matches!(source, Source::Notification) && keeps_revocation(old, new))
     });
     if stale && ownership == Ownership::Keep {
@@ -205,7 +215,12 @@ pub async fn apply_snapshot(
         _ => new.clone(),
     };
     let purchase_id = existing.as_ref().map_or_else(Uuid::new_v4, |row| row.id);
-    upsert(conn, project, purchase_id, &current, new_owner, now).await?;
+    // History dates a late refund to its event; for ordering, the newest state seen counts.
+    let mut stored = current.clone();
+    if let Some(old) = &old_state {
+        stored.as_of = stored.as_of.max(old.as_of);
+    }
+    upsert(conn, project, purchase_id, &stored, new_owner, now).await?;
 
     // History records every transition, linked or not, diffed against the stored
     // state (unlike the webhook events below).
@@ -247,6 +262,17 @@ pub async fn apply_snapshot(
         outbox::enqueue(conn, project, event, owner, &current, from, now).await?;
     }
     Ok(())
+}
+
+/// Whether `new` is a Google refund that arrives after the end of the subscription was
+/// already fetched, for the order that paid for it. Google shows a refunded subscription as `expired`; only the
+/// notification tells, so it counts even if it is older.
+fn late_refund(old: &PurchaseSnapshot, new: &PurchaseSnapshot, source: Source) -> bool {
+    new.store == Store::PlayStore
+        && matches!(source, Source::Notification)
+        && old.status == PurchaseStatus::Expired
+        && new.status.is_revoked()
+        && new.store_transaction_id == old.store_transaction_id
 }
 
 /// Whether `new` leaves a refund or dispute standing. After one, Creem still sends the

@@ -5,7 +5,7 @@ use clap::Parser;
 use entitle_server::cli::{Cli, Command, RotateArgs, run_admin};
 use entitle_server::config::Config;
 use entitle_server::rate_limit::SdkBudget;
-use entitle_server::{Adapters, AppState, Cipher, MIGRATOR, fx, outbox, rotate, router};
+use entitle_server::{Adapters, AppState, Cipher, MIGRATOR, fx, outbox, recheck, rotate, router};
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -74,13 +74,20 @@ async fn serve() -> anyhow::Result<()> {
         config.webhook_allow_private,
         shutdown_rx.clone(),
     ));
-    let fx_worker = tokio::spawn(fx::run_worker(db.clone(), shutdown_rx));
+    let fx_worker = tokio::spawn(fx::run_worker(db.clone(), shutdown_rx.clone()));
+    let adapters = Adapters::real();
+    let recheck_worker = tokio::spawn(recheck::run_worker(
+        db.clone(),
+        cipher.clone(),
+        adapters.clone(),
+        shutdown_rx,
+    ));
 
     let state = AppState {
         db,
         cipher,
         admin_token: config.admin_token.into(),
-        adapters: Adapters::real(),
+        adapters,
         webhook_allow_private: config.webhook_allow_private,
         trust_proxy: config.trust_proxy,
         public_url: config.public_url.map(Into::into),
@@ -100,6 +107,7 @@ async fn serve() -> anyhow::Result<()> {
     let _ = shutdown_tx.send(true);
     worker.await?;
     fx_worker.await?;
+    recheck_worker.await?;
     tracing::info!("shut down cleanly");
     Ok(())
 }

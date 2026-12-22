@@ -43,6 +43,12 @@ pub struct FakeNotification {
 /// snapshots as JSON, fetches answer from a map the test fills.
 pub struct FakeAdapter<C> {
     pub fetch: Mutex<HashMap<String, Vec<PurchaseSnapshot>>>,
+    /// Ids asked for, in order.
+    pub fetched: Mutex<Vec<String>>,
+    /// Fetches fail as if the store were down.
+    pub down: Mutex<bool>,
+    /// Fetches wait while a test holds this for writing.
+    pub gate: tokio::sync::RwLock<()>,
     pub checkouts: Mutex<Vec<CheckoutRequest>>,
     /// `check_credentials` fails with this message when set.
     pub reject_credentials: Mutex<Option<String>>,
@@ -53,6 +59,9 @@ impl<C> FakeAdapter<C> {
     fn new() -> Self {
         FakeAdapter {
             fetch: Mutex::default(),
+            fetched: Mutex::default(),
+            down: Mutex::default(),
+            gate: tokio::sync::RwLock::default(),
             checkouts: Mutex::default(),
             reject_credentials: Mutex::default(),
             _creds: PhantomData,
@@ -85,6 +94,11 @@ impl<C: Send + Sync + 'static> StoreAdapter for FakeAdapter<C> {
         _: &C,
         id: &str,
     ) -> Result<Vec<PurchaseSnapshot>, AdapterError> {
+        self.fetched.lock().unwrap().push(id.into());
+        let _open = self.gate.read().await;
+        if *self.down.lock().unwrap() {
+            return Err(AdapterError::Upstream("down".into()));
+        }
         self.fetch
             .lock()
             .unwrap()

@@ -163,6 +163,9 @@ Docker builds work): `Client::new(api_key, test_mode)` (or `with_base_url`, used
   scheduled_cancel|past_due|unpaid|paused|expired|canceled|update`,
   `refund.created`, `dispute.created`. Unrelated events (`credits.*`) → empty
   `snapshots`. `test_mode` → `Environment::Sandbox`.
+- An `expired` subscription can become active again (Creem goes on retrying the payment), so
+  the server's check of lapsed subscriptions includes it for 30 days, unlike for Apple and
+  Google.
 - `fetch_purchases(id)`: `sub_…` → subscription, `ch_…` → checkout session
   (its subscription or one-time order, mapped like `checkout.completed`). Then
   `GET /transactions` for the charge behind it (`GET /transactions/search` by order id

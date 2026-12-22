@@ -87,6 +87,8 @@ pub trait StoreAdapter: Send + Sync {
     /// Fetch the authoritative current state for an identifier the app submitted:
     /// Apple transaction id, Google purchase token, Creem subscription (`sub_…`)
     /// or checkout (`ch_…`) id. Returns [`AdapterError::NotFound`] if unknown.
+    /// The server also calls it with the stored `original_transaction_id` of
+    /// subscriptions that lapsed without a notification.
     async fn fetch_purchases(
         &self,
         credentials: &Self::Credentials,
