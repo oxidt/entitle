@@ -751,3 +751,6 @@ const ok = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(v1))
 Delivery: any 2xx is success. Otherwise retried with exponential backoff (30 s,
 1 min, 2 min, … capped at 6 h) for up to 15 attempts (~1.4 days). Deliveries are
 at-least-once: deduplicate on `id`. Order is not guaranteed.
+
+An endpoint has 10 s to answer, so answer first and process afterwards. A slow
+endpoint delays only its own deliveries.

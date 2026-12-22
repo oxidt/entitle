@@ -1,7 +1,9 @@
 //! Outgoing webhooks: a transactional outbox in Postgres, drained by a worker
 //! that leases rows (`FOR UPDATE SKIP LOCKED` in a short transaction), sends
-//! without holding locks, and retries with exponential backoff.
+//! without holding locks, and retries with exponential backoff. Each endpoint is
+//! served by its own task, so one that hangs delays only its own deliveries.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +11,7 @@ use chrono::{DateTime, Utc};
 use entitle_core::{CustomerId, EventType, ProjectId, PurchaseSnapshot};
 use sqlx::{FromRow, PgConnection, PgPool};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::crypto::{Cipher, signature_header};
@@ -16,12 +19,15 @@ use crate::customers::{self, PurchaseView};
 
 pub const SIGNATURE_HEADER: &str = "entitle-signature";
 pub const MAX_ATTEMPTS: i32 = 15;
-const BATCH: i64 = 20;
+/// Rows claimed at once for one endpoint, sent one after the other.
+const BATCH: i64 = 10;
+/// Endpoints served at the same time.
+const MAX_ENDPOINTS: usize = 32;
 const IDLE_POLL: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a claimed batch is reserved for its worker. Longer than a whole batch
-/// of timed-out sends (`BATCH` × `REQUEST_TIMEOUT`); after it, a crashed worker's
-/// rows are claimed again.
+/// of timed-out sends (`BATCH` × `REQUEST_TIMEOUT` each for DNS and the request);
+/// after it, a crashed worker's rows are claimed again.
 pub const LEASE: Duration = Duration::from_secs(5 * 60);
 
 /// Delay before retry number `attempts` (1-based): 30s, 1m, 2m, … capped at 6h.
@@ -60,7 +66,7 @@ impl Egress {
         match self {
             Egress::Any(http) => Ok(http.clone()),
             Egress::Public => {
-                // A stalled resolver must not hold up the (sequential) worker.
+                // A stalled resolver must not hold up the endpoint's other deliveries.
                 let pinned =
                     tokio::time::timeout(REQUEST_TIMEOUT, oxidt_egress::guard_host_async(url))
                         .await
@@ -166,33 +172,68 @@ struct Due {
     endpoint_id: Uuid,
     url: String,
     sealed_secret: Vec<u8>,
+    next_attempt_at: DateTime<Utc>,
 }
 
-/// Delivers one batch of due webhooks. Returns how many were attempted.
+/// Claims due rows of up to `endpoints` endpoints that are not in `busy`, longest
+/// waiting first, and groups them by endpoint.
 ///
 /// Rows are claimed with a lease in one short transaction and each result is
 /// recorded in another, so no locks are held while sending.
-pub async fn deliver_due(db: &PgPool, cipher: &Cipher, egress: &Egress) -> anyhow::Result<usize> {
-    let due: Vec<Due> = sqlx::query_as(
-        "WITH claimed AS (
-            SELECT id FROM outbox
-            WHERE status = 'pending' AND next_attempt_at <= now()
-              AND (locked_until IS NULL OR locked_until <= now())
-            ORDER BY next_attempt_at
-            LIMIT $1
-            FOR UPDATE SKIP LOCKED
+async fn claim(db: &PgPool, busy: &[Uuid], endpoints: usize) -> sqlx::Result<Vec<Vec<Due>>> {
+    let mut due: Vec<Due> = sqlx::query_as(
+        "WITH ready AS (
+            SELECT e.id FROM webhook_endpoints e
+            CROSS JOIN LATERAL (
+                SELECT next_attempt_at FROM outbox
+                WHERE endpoint_id = e.id AND status = 'pending' AND next_attempt_at <= now()
+                  AND (locked_until IS NULL OR locked_until <= now())
+                ORDER BY next_attempt_at
+                LIMIT 1
+            ) oldest
+            WHERE e.id <> ALL($1)
+            ORDER BY oldest.next_attempt_at
+            LIMIT $2
+         ), claimed AS (
+            SELECT due.id FROM ready
+            CROSS JOIN LATERAL (
+                SELECT id FROM outbox
+                WHERE endpoint_id = ready.id AND status = 'pending' AND next_attempt_at <= now()
+                  AND (locked_until IS NULL OR locked_until <= now())
+                ORDER BY next_attempt_at
+                LIMIT $3
+                FOR UPDATE SKIP LOCKED
+            ) due
          )
-         UPDATE outbox o SET locked_until = now() + make_interval(secs => $2)
+         UPDATE outbox o SET locked_until = now() + make_interval(secs => $4)
          FROM claimed, webhook_endpoints e
          WHERE o.id = claimed.id AND e.id = o.endpoint_id
-         RETURNING o.id, o.payload, o.attempts, e.id AS endpoint_id, e.url, e.sealed_secret",
+         RETURNING o.id, o.payload, o.attempts, o.next_attempt_at,
+            e.id AS endpoint_id, e.url, e.sealed_secret",
     )
+    .bind(busy)
+    .bind(endpoints as i64)
     .bind(BATCH)
     .bind(LEASE.as_secs_f64())
     .fetch_all(db)
     .await?;
+    due.sort_by_key(|d| d.next_attempt_at);
 
-    for d in &due {
+    let mut batches: BTreeMap<Uuid, Vec<Due>> = BTreeMap::new();
+    for d in due {
+        batches.entry(d.endpoint_id).or_default().push(d);
+    }
+    Ok(batches.into_values().collect())
+}
+
+/// Sends one endpoint's claimed rows in order and records each result.
+async fn deliver(
+    db: &PgPool,
+    cipher: &Cipher,
+    egress: &Egress,
+    batch: &[Due],
+) -> anyhow::Result<()> {
+    for d in batch {
         let attempts = d.attempts + 1;
         match send(cipher, egress, d).await {
             Ok(()) => {
@@ -228,7 +269,17 @@ pub async fn deliver_due(db: &PgPool, cipher: &Cipher, egress: &Egress) -> anyho
             }
         }
     }
-    Ok(due.len())
+    Ok(())
+}
+
+/// Delivers one round of due webhooks, endpoint by endpoint, and returns how many
+/// were attempted. The server runs [`run_worker`], which serves endpoints side by side.
+pub async fn deliver_due(db: &PgPool, cipher: &Cipher, egress: &Egress) -> anyhow::Result<usize> {
+    let batches = claim(db, &[], MAX_ENDPOINTS).await?;
+    for batch in &batches {
+        deliver(db, cipher, egress, batch).await?;
+    }
+    Ok(batches.iter().map(Vec::len).sum())
 }
 
 async fn send(cipher: &Cipher, egress: &Egress, d: &Due) -> Result<(), String> {
@@ -257,32 +308,60 @@ async fn send(cipher: &Cipher, egress: &Egress, d: &Due) -> Result<(), String> {
     }
 }
 
-/// Drains the outbox until `shutdown` flips to `true`.
+/// Drains the outbox until `shutdown` flips to `true`, then finishes the batches
+/// already claimed.
 pub async fn run_worker(
     db: PgPool,
     cipher: Arc<Cipher>,
     allow_private: bool,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let egress = Egress::new(allow_private);
+    let egress = Arc::new(Egress::new(allow_private));
+    let mut tasks = JoinSet::new();
+    // The endpoint each running task serves.
+    let mut serving: HashMap<tokio::task::Id, Uuid> = HashMap::new();
     tracing::info!("webhook worker started");
-    loop {
-        let sleep = match deliver_due(&db, &cipher, &egress).await {
-            Ok(0) => IDLE_POLL,
-            Ok(_) => Duration::ZERO,
-            Err(error) => {
-                tracing::error!(?error, "webhook worker batch failed");
-                IDLE_POLL
+    while !*shutdown.borrow() {
+        if serving.len() < MAX_ENDPOINTS {
+            let busy: Vec<Uuid> = serving.values().copied().collect();
+            match claim(&db, &busy, MAX_ENDPOINTS - serving.len()).await {
+                Ok(batches) => {
+                    for batch in batches {
+                        let endpoint = batch[0].endpoint_id;
+                        let (db, cipher, egress) = (db.clone(), cipher.clone(), egress.clone());
+                        let task = tasks.spawn(async move {
+                            if let Err(error) = deliver(&db, &cipher, &egress, &batch).await {
+                                tracing::error!(?error, endpoint_id = %endpoint, "webhook batch failed");
+                            }
+                        });
+                        serving.insert(task.id(), endpoint);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(?error, "claiming webhooks failed");
+                    tokio::select! {
+                        _ = tokio::time::sleep(IDLE_POLL) => {}
+                        changed = shutdown.changed() => if changed.is_err() { break },
+                    }
+                }
             }
-        };
-        tokio::select! {
-            _ = tokio::time::sleep(sleep) => {}
-            _ = shutdown.changed() => break,
         }
-        if *shutdown.borrow() {
-            break;
+        tokio::select! {
+            Some(done) = tasks.join_next_with_id() => {
+                let id = match done {
+                    Ok((id, ())) => id,
+                    Err(error) => {
+                        tracing::error!(%error, "webhook task failed");
+                        error.id()
+                    }
+                };
+                serving.remove(&id);
+            }
+            _ = tokio::time::sleep(IDLE_POLL) => {}
+            changed = shutdown.changed() => if changed.is_err() { break },
         }
     }
+    while tasks.join_next().await.is_some() {}
     tracing::info!("webhook worker stopped");
 }
 

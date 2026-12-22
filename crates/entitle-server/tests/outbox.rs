@@ -9,7 +9,7 @@ use common::TestApp;
 use entitle_core::testing::sub;
 use entitle_core::{CustomerId, Store};
 use entitle_server::crypto::sign_webhook;
-use entitle_server::outbox::{Egress, MAX_ATTEMPTS, deliver_due};
+use entitle_server::outbox::{Egress, MAX_ATTEMPTS, deliver_due, run_worker};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -350,4 +350,92 @@ async fn admin_lists_failed_deliveries_and_retries_them(db: PgPool) {
         )
         .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+async fn wait_for(app: &TestApp, sql: &'static str, expected: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while app.count(sql).await != expected {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {expected} from: {sql}"));
+}
+
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn a_hanging_endpoint_does_not_delay_others(db: PgPool) {
+    // Requests to this endpoint wait until the test adds permits.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let hits = Arc::new(Mutex::new(0));
+    let (g, h) = (gate.clone(), hits.clone());
+    let slow = axum::Router::new().route(
+        "/slow",
+        post(move || {
+            let (g, h) = (g.clone(), h.clone());
+            async move {
+                *h.lock().unwrap() += 1;
+                g.acquire().await.unwrap().forget();
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}/slow", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, slow).await.unwrap() });
+    let (rx, url) = receiver().await;
+    let (app, _) = setup(db, &slow_url).await;
+    let (status, _) = app
+        .admin(
+            Method::POST,
+            &format!("/admin/v1/projects/{}/webhooks", app.project),
+            json!({"url": url}),
+        )
+        .await;
+    assert!(status.is_success());
+
+    // The hanging endpoint has a backlog that is older than the other's delivery.
+    sqlx::query(
+        "INSERT INTO outbox (id, endpoint_id, event_id, event_type, customer_id, payload, next_attempt_at)
+         SELECT gen_random_uuid(), endpoint_id, gen_random_uuid(), event_type, customer_id, payload,
+            now() - interval '1 hour'
+         FROM outbox, generate_series(1, 50)",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let queue_healthy =
+        "INSERT INTO outbox (id, endpoint_id, event_id, event_type, customer_id, payload)
+         SELECT gen_random_uuid(), e.id, gen_random_uuid(), o.event_type, o.customer_id, o.payload
+         FROM webhook_endpoints e, (SELECT * FROM outbox LIMIT 1) o WHERE e.url LIKE '%/hook'";
+    sqlx::query(queue_healthy).execute(&app.db).await.unwrap();
+
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(run_worker(
+        app.db.clone(),
+        Arc::new(common::cipher()),
+        true,
+        shutdown,
+    ));
+    let delivered = "SELECT count(*) FROM outbox WHERE status = 'delivered'";
+    wait_for(&app, delivered, 1).await;
+    // Events queued while the other endpoint still hangs go out too.
+    sqlx::query(queue_healthy).execute(&app.db).await.unwrap();
+    wait_for(&app, delivered, 2).await;
+    assert_eq!(rx.received.lock().unwrap().len(), 2);
+    assert_eq!(
+        *hits.lock().unwrap(),
+        1,
+        "one request at a time per endpoint"
+    );
+
+    // Shutdown finishes the claimed deliveries and leaves no leases behind.
+    stop.send(true).unwrap();
+    gate.add_permits(100);
+    worker.await.unwrap();
+    assert_eq!(app.count(delivered).await, 12);
+    assert_eq!(
+        app.count("SELECT count(*) FROM outbox WHERE locked_until IS NOT NULL")
+            .await,
+        0
+    );
 }
