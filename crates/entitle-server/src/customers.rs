@@ -425,15 +425,27 @@ async fn merge(
 /// `customer_id` to NULL).
 pub async fn delete(db: &PgPool, customer: CustomerId) -> ApiResult<()> {
     let mut tx = db.begin().await?;
-    sqlx::query("DELETE FROM outbox WHERE customer_id = $1")
-        .bind(customer.0)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM purchases WHERE customer_id = $1")
-        .bind(customer.0)
-        .execute(&mut *tx)
-        .await?;
+    // A purchase that is being linked to the customer shows up only once that change is
+    // done, which locking the customer waits for: delete purchases before and after.
+    for wait in [true, false] {
+        sqlx::query("DELETE FROM purchases WHERE customer_id = $1")
+            .bind(customer.0)
+            .execute(&mut *tx)
+            .await?;
+        if wait {
+            sqlx::query("SELECT id FROM customers WHERE id = $1 FOR UPDATE")
+                .bind(customer.0)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     sqlx::query("DELETE FROM customers WHERE id = $1")
+        .bind(customer.0)
+        .execute(&mut *tx)
+        .await?;
+    // Last: the deletes above wait for changes to the customer's purchases in progress,
+    // whose events are in the outbox by now.
+    sqlx::query("DELETE FROM outbox WHERE customer_id = $1")
         .bind(customer.0)
         .execute(&mut *tx)
         .await?;

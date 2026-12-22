@@ -81,3 +81,59 @@ async fn export_then_erase(db: PgPool) {
     assert_ne!(fresh["customer_id"], info["customer_id"]);
     assert_eq!(fresh["entitlements"], json!({}));
 }
+
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn erasure_covers_the_event_of_a_change_in_progress(db: PgPool) {
+    erase_during(db, true).await;
+}
+
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn erasure_covers_the_event_of_a_purchase_being_linked(db: PgPool) {
+    erase_during(db, false).await;
+}
+
+/// Erases alice while another transaction changes a purchase, which is hers already
+/// (`linked`) or becomes hers, and queues the event.
+async fn erase_during(db: PgPool, linked: bool) {
+    let app = TestApp::new(db).await;
+    app.admin(
+        Method::POST,
+        &format!("/admin/v1/projects/{}/webhooks", app.project),
+        json!({"url": "http://127.0.0.1:9/hook"}),
+    )
+    .await;
+    let info = app.customer("alice").await;
+    let alice = CustomerId(info["customer_id"].as_str().unwrap().parse().unwrap());
+    let now = Utc::now();
+    let mut s = sub(
+        Store::Creem,
+        "prod_pro",
+        now,
+        Some(now + Duration::days(30)),
+    );
+    s.customer_ref = linked.then_some(alice);
+    app.notify("creem", "evt_1", vec![s]).await;
+
+    let mut change = app.db.begin().await.unwrap();
+    sqlx::query("UPDATE purchases SET customer_id = $1")
+        .bind(alice.0)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    let (erased, ()) = tokio::join!(entitle_server::customers::delete(&app.db, alice), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sqlx::query(
+            "INSERT INTO outbox (id, endpoint_id, event_id, event_type, customer_id, payload)
+                 SELECT gen_random_uuid(), id, gen_random_uuid(), 'renewal', $1, '{}'
+                 FROM webhook_endpoints",
+        )
+        .bind(alice.0)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+        change.commit().await.unwrap();
+    });
+    erased.unwrap();
+    assert_eq!(app.count("SELECT count(*) FROM outbox").await, 0);
+    assert_eq!(app.count("SELECT count(*) FROM purchases").await, 0);
+}
