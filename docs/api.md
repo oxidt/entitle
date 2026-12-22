@@ -728,7 +728,7 @@ Event `type`s:
 | Type | When |
 |---|---|
 | `initial_purchase` | a purchase is linked to a customer for the first time |
-| `renewal` | expiry moved forward (renewal, billing recovered) |
+| `renewal` | expiry moved forward (renewal, billing recovered), except when a grace period is merely extended |
 | `cancellation` | auto-renew turned off / cancellation scheduled |
 | `uncancellation` | auto-renew turned back on |
 | `expiration` | the subscription expired |
@@ -751,6 +751,11 @@ const ok = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(v1))
 Delivery: any 2xx is success. Otherwise retried with exponential backoff (30 s,
 1 min, 2 min, … capped at 6 h) for up to 15 attempts (~1.4 days). Deliveries are
 at-least-once: deduplicate on `id`. Order is not guaranteed.
+
+Events come from store notifications, from syncs, and from the server itself: when a
+subscription's period ended 5 minutes ago and the store sent nothing, the server asks the
+store for the current state. It asks again at growing intervals (at most a day apart) for
+up to 60 days, so a missed renewal is still announced.
 
 An endpoint has 10 s to answer, so answer first and process afterwards. A slow
 endpoint delays only its own deliveries.

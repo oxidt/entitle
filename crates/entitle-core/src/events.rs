@@ -96,7 +96,10 @@ pub fn diff_events(old: Option<&PurchaseSnapshot>, new: &PurchaseSnapshot) -> Ve
         (Some(o), Some(n)) => n > o,
         _ => false,
     };
-    if extended && !product_changed && has_access(new.status) {
+    // Google extends the expiry during a grace period, without a new paid order.
+    let grace_extension = new.status == PurchaseStatus::GracePeriod
+        && new.store_transaction_id == old.store_transaction_id;
+    if extended && !product_changed && has_access(new.status) && !grace_extension {
         v.push(EventType::Renewal);
     }
     match (will_renew(old), will_renew(new)) {
@@ -142,6 +145,28 @@ mod tests {
         new.expires_at = Some(at(60));
         new.store_transaction_id = "t2".into();
         assert_eq!(diff_events(Some(&base()), &new), vec![Renewal]);
+    }
+
+    #[test]
+    fn a_grace_extension_is_no_renewal_but_the_recovery_is() {
+        let mut grace = base();
+        grace.status = PurchaseStatus::GracePeriod;
+        grace.expires_at = Some(at(31));
+        assert_eq!(diff_events(Some(&base()), &grace), vec![BillingIssue]);
+        let mut longer = grace.clone();
+        longer.expires_at = Some(at(33));
+        assert!(diff_events(Some(&grace), &longer).is_empty());
+        let mut paid = base();
+        paid.expires_at = Some(at(60));
+        assert_eq!(diff_events(Some(&longer), &paid), vec![Renewal]);
+        // A renewal went unnoticed, and the payment after it failed.
+        let mut later = grace.clone();
+        later.store_transaction_id = "t2".into();
+        later.expires_at = Some(at(60));
+        assert_eq!(
+            diff_events(Some(&base()), &later),
+            vec![Renewal, BillingIssue]
+        );
     }
 
     #[test]
