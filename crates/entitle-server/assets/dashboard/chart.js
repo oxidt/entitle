@@ -262,7 +262,7 @@
         {
           stroke: cssColor(INK_MUTED),
           font,
-          size: 56,
+          size: 68,
           gap: 6,
           // Short charts would otherwise get only two labelled ticks.
           space: Math.min(30, height / 6),

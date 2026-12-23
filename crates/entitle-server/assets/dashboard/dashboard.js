@@ -52,7 +52,9 @@ async function refresh(section) {
   const next = new DOMParser().parseFromString(await res.text(), "text/html").body.firstElementChild;
   if (!next) return;
   localTimes(next);
+  const scrolled = section.querySelector(".table-scroll")?.scrollLeft;
   section.replaceWith(next);
+  if (scrolled) next.querySelector(".table-scroll")?.scrollTo(scrolled, 0);
 }
 
 document.addEventListener("click", (e) => {
