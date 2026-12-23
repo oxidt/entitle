@@ -253,10 +253,11 @@ async fn deliver(
                 .await?;
             }
             Err(error) => {
-                let status = if attempts >= MAX_ATTEMPTS {
-                    "failed"
+                // For a failed one, `next_attempt_at` is the time of the last attempt.
+                let (status, wait) = if attempts >= MAX_ATTEMPTS {
+                    ("failed", chrono::Duration::zero())
                 } else {
-                    "pending"
+                    ("pending", backoff(attempts))
                 };
                 tracing::warn!(outbox_id = %d.id, endpoint_id = %d.endpoint_id, attempts, %error, "webhook delivery failed");
                 sqlx::query(
@@ -268,7 +269,7 @@ async fn deliver(
                 .bind(status)
                 .bind(attempts)
                 .bind(error)
-                .bind(backoff(attempts).num_seconds() as f64)
+                .bind(wait.num_seconds() as f64)
                 .execute(db)
                 .await?;
             }

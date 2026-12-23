@@ -153,7 +153,9 @@ async fn retries_with_backoff_then_gives_up(db: PgPool) {
     deliver_due(&app.db, &common::cipher(), &http)
         .await
         .unwrap();
-    assert_eq!(row(&app).await.0, "failed");
+    let (status, _, waits, _) = row(&app).await;
+    assert_eq!(status, "failed");
+    assert!(!waits, "keeps the time of the last attempt");
 }
 
 #[sqlx::test(migrator = "entitle_server::MIGRATOR")]
