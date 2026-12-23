@@ -699,7 +699,8 @@ Configure these URLs in the store consoles:
 | Google Play RTDN (Pub/Sub push subscription, with OIDC auth) | `POST /webhooks/google/{project_id}` |
 
 Answers `200` when processed or already processed (deduplicated by the store's
-event id). Out-of-order deliveries never overwrite newer state.
+event id). Out-of-order deliveries never overwrite newer state. Notifications
+about events older than 90 days are ignored: their ids are no longer kept.
 
 ## Outgoing webhooks
 

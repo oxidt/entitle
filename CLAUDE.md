@@ -47,6 +47,7 @@ cargo test -p entitle-server --lib export_bindings    # regenerate sdk/js/src/ge
 - Adapters return state (`PurchaseSnapshot`), never events. The server derives events.
 - Ordering: a snapshot with older `as_of` never overwrites newer state. Inbound events are
   deduplicated by `(project, store, event_id)` in the same transaction as the state change.
+  Ids are deleted after a while (`cleanup.rs`); events older than that are ignored.
 - Outgoing webhooks are written to `outbox` in the same transaction; the worker claims rows with
   `FOR UPDATE SKIP LOCKED` + a `locked_until` lease in a short transaction, sends without holding
   locks, and retries with exponential backoff.

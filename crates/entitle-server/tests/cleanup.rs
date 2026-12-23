@@ -1,7 +1,10 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
+use chrono::{Duration, Utc};
 use common::TestApp;
+use entitle_core::Store;
+use entitle_core::testing::sub;
 use entitle_server::cleanup::delete_old;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -49,8 +52,8 @@ async fn old_store_events_are_deleted_in_batches(db: PgPool) {
     let app = TestApp::new(db).await;
     sqlx::query(
         "INSERT INTO store_events (project_id, store, event_id, received_at)
-         SELECT $1, 'creem', 'old ' || n, now() - interval '91 days' FROM generate_series(1, 5001) n
-         UNION ALL SELECT $1, 'creem', 'recent', now() - interval '89 days'",
+         SELECT $1, 'creem', 'old ' || n, now() - interval '92 days' FROM generate_series(1, 5002) n
+         UNION ALL SELECT $1, 'creem', 'recent', now() - interval '90 days 12 hours'",
     )
     .bind(app.project)
     .execute(&app.db)
@@ -103,4 +106,26 @@ async fn a_retry_of_a_delivery_that_is_being_deleted_is_not_confirmed(db: PgPool
         cleanup.commit().await.unwrap();
     });
     assert_eq!(retry.0, StatusCode::NOT_FOUND);
+}
+
+/// Its id may be forgotten already, and the purchase erased since.
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn a_store_event_older_than_the_remembered_ids_is_ignored(db: PgPool) {
+    let app = TestApp::new(db).await;
+    let send = |id: &'static str, days| {
+        let now = Utc::now();
+        let mut s = sub(
+            Store::Creem,
+            "prod_pro",
+            now,
+            Some(now + Duration::days(30)),
+        );
+        s.original_transaction_id = id.into();
+        s.as_of = now - Duration::days(days);
+        app.notify("creem", id, vec![s])
+    };
+    assert_eq!(send("old", 91).await, StatusCode::OK);
+    assert_eq!(app.count("SELECT count(*) FROM purchases").await, 0);
+    assert_eq!(send("late", 89).await, StatusCode::OK);
+    assert_eq!(app.count("SELECT count(*) FROM purchases").await, 1);
 }

@@ -7,6 +7,9 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// How long failed deliveries are kept and store events are accepted. Stores resend a
+/// notification for days, at most weeks.
+pub const KEEP_DAYS: i32 = 90;
 /// Rows deleted per statement, so that each holds its locks only briefly.
 const BATCH: i64 = 5000;
 
@@ -15,13 +18,12 @@ const BATCH: i64 = 5000;
 const DELIVERIES: &str = "DELETE FROM outbox WHERE id IN (
     SELECT id FROM outbox
     WHERE (status = 'delivered' AND delivered_at < now() - interval '30 days')
-       OR (status = 'failed' AND next_attempt_at < now() - interval '90 days')
+       OR (status = 'failed' AND next_attempt_at < now() - make_interval(days => $2))
     LIMIT $1 FOR UPDATE SKIP LOCKED)";
-/// Far longer than stores resend a notification. One that came later still could not
-/// undo newer state, which is ordered by `as_of`.
+/// Ids are kept a day longer than events are accepted: the store's clock may be ahead.
 const STORE_EVENTS: &str = "DELETE FROM store_events WHERE (project_id, store, event_id) IN (
     SELECT project_id, store, event_id FROM store_events
-    WHERE received_at < now() - interval '90 days'
+    WHERE received_at < now() - make_interval(days => $2 + 1)
     LIMIT $1 FOR UPDATE SKIP LOCKED)";
 
 /// Deletes everything that is old enough.
@@ -31,6 +33,7 @@ pub async fn delete_old(db: &PgPool) -> sqlx::Result<()> {
         loop {
             let deleted = sqlx::query(delete)
                 .bind(BATCH)
+                .bind(KEEP_DAYS)
                 .execute(db)
                 .await?
                 .rows_affected();

@@ -6,11 +6,12 @@ use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use entitle_core::{InboundNotification, ProjectId, Store};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::cleanup::KEEP_DAYS;
 use crate::error::{ApiError, ApiResult};
 use crate::extract::Path;
 use crate::purchases::{Source, apply_snapshot};
@@ -60,6 +61,11 @@ async fn inbound(
     }
     let now = Utc::now();
     for snapshot in &parsed.snapshots {
+        // It may have been processed before, and the purchase erased since.
+        if snapshot.as_of < now - Duration::days(KEEP_DAYS.into()) {
+            tracing::warn!(%project, %store, event_id = %parsed.event_id, "ignoring an old store notification");
+            continue;
+        }
         apply_snapshot(&mut tx, project, snapshot, Source::Notification, now).await?;
     }
     tx.commit().await?;
