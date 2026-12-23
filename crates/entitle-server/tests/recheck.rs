@@ -435,6 +435,20 @@ async fn a_google_grace_extension_is_announced(db: PgPool) {
     );
 }
 
+/// The notification took longer than the extension lasted.
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn a_grace_extension_that_is_over_is_not_announced(db: PgPool) {
+    let (app, alice) = setup(db).await;
+    let mut grace = lapsed(alice, "token", Duration::hours(3));
+    grace.store = Store::PlayStore;
+    grace.status = PurchaseStatus::GracePeriod;
+    app.notify("google", "n1", vec![grace.clone()]).await;
+    grace.expires_at = Some(Utc::now() - Duration::hours(1));
+    grace.as_of = Utc::now() - Duration::hours(2);
+    app.notify("google", "n2", vec![grace]).await;
+    assert_eq!(events(&app).await, ["billing_issue", "initial_purchase"]);
+}
+
 #[sqlx::test(migrator = "entitle_server::MIGRATOR")]
 async fn a_superseded_check_is_decided_anew(db: PgPool) {
     let (app, alice) = setup(db).await;

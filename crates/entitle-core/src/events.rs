@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::entitlements::access_until;
@@ -79,8 +80,13 @@ fn will_renew(p: &PurchaseSnapshot) -> bool {
 }
 
 /// Events caused by moving from `old` (stored state, if any) to `new`.
-/// Call only for snapshots that are actually applied (not stale ones).
-pub fn diff_events(old: Option<&PurchaseSnapshot>, new: &PurchaseSnapshot) -> Vec<EventType> {
+/// Call only for snapshots that are actually applied (not stale ones). `now` decides
+/// whether access is back: a delayed notification may tell of access that is over.
+pub fn diff_events(
+    old: Option<&PurchaseSnapshot>,
+    new: &PurchaseSnapshot,
+    now: DateTime<Utc>,
+) -> Vec<EventType> {
     let Some(old) = old else {
         // First time we see this purchase.
         let mut v = Vec::new();
@@ -116,7 +122,7 @@ pub fn diff_events(old: Option<&PurchaseSnapshot>, new: &PurchaseSnapshot) -> Ve
     let billing_issue = billing_problem(new.status) && !billing_problem(old.status);
     if extended && !product_changed && has_access(new.status) && !grace_extension {
         v.push(EventType::Renewal);
-    } else if !product_changed && access_until(new, new.as_of) > access_until(old, new.as_of) {
+    } else if !product_changed && access_until(new, now) > access_until(old, now) {
         // Not a renewal: that would count as revenue.
         if old.status.is_revoked() {
             v.push(EventType::RefundReversed);
@@ -151,6 +157,11 @@ mod tests {
     use crate::model::Store;
     use crate::testing::{at, sub};
     use EventType::*;
+
+    /// Processed as soon as the store reports it.
+    fn diff_events(old: Option<&PurchaseSnapshot>, new: &PurchaseSnapshot) -> Vec<EventType> {
+        super::diff_events(old, new, new.as_of)
+    }
 
     fn base() -> PurchaseSnapshot {
         sub(Store::AppStore, "pro_monthly", at(0), Some(at(30)))

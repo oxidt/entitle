@@ -236,7 +236,7 @@ pub async fn apply_snapshot(
 
     // History records every transition, linked or not, diffed against the stored
     // state (unlike the webhook events below).
-    let transition = diff_events(old_state.as_ref(), &current);
+    let transition = diff_events(old_state.as_ref(), &current, now);
     let state_changed = match &old_state {
         None => true,
         Some(old) => !stale && !same_state(old, &current),
@@ -260,7 +260,7 @@ pub async fn apply_snapshot(
     };
     let mut events = match (old_owner, stale) {
         // Newly linked: announce it as if seen for the first time.
-        (None, _) => diff_events(None, &current),
+        (None, _) => diff_events(None, &current, now),
         (Some(_), true) => Vec::new(),
         (Some(_), false) => transition,
     };
