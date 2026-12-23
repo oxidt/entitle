@@ -370,9 +370,17 @@ pub async fn log_in(
     }
     let result = match plan {
         LoginPlan::AlreadyLinked(id) => Ok((id, false)),
-        LoginPlan::AttachAlias(id) => add_alias(&mut tx, project, id, new)
-            .await
-            .map(|()| (id, true)),
+        LoginPlan::AttachAlias(id) => match add_alias(&mut tx, project, id, new).await {
+            Ok(()) => {
+                let now = Utc::now();
+                for purchase in customer_purchases(&mut tx, id).await? {
+                    let event = EventType::Alias;
+                    outbox::enqueue(&mut tx, project, event, id, &purchase, None, now).await?;
+                }
+                Ok((id, true))
+            }
+            Err(e) => Err(e),
+        },
         LoginPlan::Merge { from, into } => match merge(&mut tx, from, into).await {
             Ok(moved) => {
                 let now = Utc::now();

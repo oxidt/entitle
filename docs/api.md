@@ -207,7 +207,7 @@ Rules (RevenueCat-like):
 
 | Current customer | `new_app_user_id` | Result |
 |---|---|---|
-| anonymous | unknown | `new_app_user_id` becomes an alias of the current customer |
+| anonymous | unknown | `new_app_user_id` becomes an alias of the current customer. Sends an `alias` webhook event per purchase |
 | anonymous | belongs to another customer | the anonymous customer is **merged into** that customer (aliases, account tokens, purchases, grants move; anonymous customer is deleted). Sends a `transfer` webhook event per moved purchase |
 | identified | anything | no merge; switches to `new_app_user_id`, creating it if unknown |
 | already the same customer | – | no-op |
@@ -740,6 +740,7 @@ Event `type`s:
 | `resume` | access is back without a new paid period, e.g. a pause ended. If a new period was paid, `renewal` is sent instead |
 | `product_change` | the subscription switched product, also when that ends a pause or follows a refund |
 | `transfer` | a restore or a login (merge of an anonymous customer) moved the purchase to another customer; one event per purchase |
+| `alias` | an anonymous customer with purchases logged in with a new app user id, now in `customer.app_user_ids`; one event per purchase. `customer.id` stays the same |
 
 New types may be added: ignore the ones you do not know.
 

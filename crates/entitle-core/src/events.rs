@@ -28,6 +28,8 @@ pub enum EventType {
     ProductChange,
     /// A purchase moved to another customer after a restore or a login.
     Transfer,
+    /// The customer of a purchase logged in for the first time: a new app user id.
+    Alias,
 }
 
 impl EventType {
@@ -45,6 +47,7 @@ impl EventType {
             EventType::Resume => "resume",
             EventType::ProductChange => "product_change",
             EventType::Transfer => "transfer",
+            EventType::Alias => "alias",
         }
     }
 }

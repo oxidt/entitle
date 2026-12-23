@@ -45,6 +45,17 @@ async fn login(app: &TestApp, current: &str, new: &str) -> (StatusCode, Value) {
     .await
 }
 
+async fn with_endpoint(app: &TestApp) {
+    let (s, _) = app
+        .admin(
+            Method::POST,
+            &format!("/admin/v1/projects/{}/webhooks", app.project),
+            json!({"url": "http://127.0.0.1:9/hook"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+}
+
 #[sqlx::test(migrator = "entitle_server::MIGRATOR")]
 async fn get_creates_customer_once(db: PgPool) {
     let app = TestApp::new(db).await;
@@ -148,14 +159,7 @@ async fn a_merge_announces_every_moved_purchase(db: PgPool) {
     let anon_info = app.customer(&a).await;
     buy(&app, cid(&anon_info), Store::AppStore, "pro_monthly", "a1").await;
     buy(&app, cid(&anon_info), Store::Creem, "prod_pro", "c1").await;
-    let (s, _) = app
-        .admin(
-            Method::POST,
-            &format!("/admin/v1/projects/{}/webhooks", app.project),
-            json!({"url": "http://127.0.0.1:9/hook"}),
-        )
-        .await;
-    assert_eq!(s, StatusCode::CREATED);
+    with_endpoint(&app).await;
 
     // Logging in twice announces it once.
     for _ in 0..2 {
@@ -187,6 +191,45 @@ async fn a_merge_announces_every_moved_purchase(db: PgPool) {
             payload["transferred_from"]["customer_id"],
             anon_info["customer_id"]
         );
+        assert!(payload["entitlements"]["pro"].is_object());
+    }
+}
+
+/// Bought anonymously, then signed up: only this event names the new user id.
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn a_first_login_announces_the_user_id_of_every_purchase(db: PgPool) {
+    let app = TestApp::new(db).await;
+    let a = anon();
+    let info = app.customer(&a).await;
+    buy(&app, cid(&info), Store::AppStore, "pro_monthly", "a1").await;
+    buy(&app, cid(&info), Store::Creem, "prod_pro", "c1").await;
+    with_endpoint(&app).await;
+
+    // Logging in twice announces it once; logging in without purchases, not at all.
+    for _ in 0..2 {
+        assert_eq!(login(&app, &a, "alice").await.0, StatusCode::OK);
+    }
+    assert_eq!(login(&app, &anon(), "bob").await.0, StatusCode::OK);
+    let empty = anon();
+    app.customer(&empty).await;
+    assert_eq!(login(&app, &empty, "carol").await.0, StatusCode::OK);
+
+    let sent: Vec<(String, Uuid, Value)> = sqlx::query_as(
+        "SELECT event_type, customer_id, payload FROM outbox
+         ORDER BY payload->'purchase'->>'store'",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for ((event, customer, payload), store) in sent.iter().zip(["app_store", "creem"]) {
+        assert_eq!(event, "alias");
+        assert_eq!(payload["type"], "alias");
+        assert_eq!(*customer, cid(&info).0);
+        assert_eq!(payload["purchase"]["store"], store);
+        assert_eq!(payload["customer"]["id"], info["customer_id"]);
+        assert_eq!(payload["customer"]["app_user_ids"], json!([a, "alice"]));
+        assert!(payload.get("transferred_from").is_none());
         assert!(payload["entitlements"]["pro"].is_object());
     }
 }
