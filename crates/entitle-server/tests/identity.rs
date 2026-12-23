@@ -140,6 +140,58 @@ async fn anonymous_login_to_existing_user_merges(db: PgPool) {
 }
 
 #[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn a_merge_announces_every_moved_purchase(db: PgPool) {
+    let app = TestApp::new(db).await;
+    let alice = app.customer("alice").await;
+    buy(&app, cid(&alice), Store::PlayStore, "pro_yearly", "g1").await;
+    let a = anon();
+    let anon_info = app.customer(&a).await;
+    buy(&app, cid(&anon_info), Store::AppStore, "pro_monthly", "a1").await;
+    buy(&app, cid(&anon_info), Store::Creem, "prod_pro", "c1").await;
+    let (s, _) = app
+        .admin(
+            Method::POST,
+            &format!("/admin/v1/projects/{}/webhooks", app.project),
+            json!({"url": "http://127.0.0.1:9/hook"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // Logging in twice announces it once.
+    for _ in 0..2 {
+        assert_eq!(login(&app, &a, "alice").await.0, StatusCode::OK);
+    }
+
+    let sent: Vec<(String, Uuid, Value)> = sqlx::query_as(
+        "SELECT event_type, customer_id, payload FROM outbox
+         ORDER BY payload->'purchase'->>'store'",
+    )
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(sent.len(), 2, "not alice's own purchase: {sent:?}");
+    for ((event, customer, payload), store) in sent.iter().zip(["app_store", "creem"]) {
+        assert_eq!(event, "transfer");
+        assert_eq!(*customer, cid(&alice).0);
+        assert_eq!(payload["purchase"]["store"], store);
+        assert_eq!(payload["customer"]["id"], alice["customer_id"]);
+        let mut ids: Vec<&str> = payload["customer"]["app_user_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [a.as_str(), "alice"]);
+        assert_eq!(
+            payload["transferred_from"]["customer_id"],
+            anon_info["customer_id"]
+        );
+        assert!(payload["entitlements"]["pro"].is_object());
+    }
+}
+
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
 async fn identified_users_are_never_merged(db: PgPool) {
     let app = TestApp::new(db).await;
     let alice = app.customer("alice").await;

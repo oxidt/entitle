@@ -7,8 +7,8 @@ use entitle_core::identity::{
     IdentityError, KnownCustomer, LoginPlan, is_anonymous, plan_login, validate_app_user_id,
 };
 use entitle_core::{
-    ActiveEntitlement, CustomerId, Environment, Money, PeriodType, ProjectId, PromotionalGrant,
-    PurchaseKind, PurchaseSnapshot, PurchaseStatus, Store, compute_entitlements,
+    ActiveEntitlement, CustomerId, Environment, EventType, Money, PeriodType, ProjectId,
+    PromotionalGrant, PurchaseKind, PurchaseSnapshot, PurchaseStatus, Store, compute_entitlements,
 };
 use serde::Serialize;
 use sqlx::{Acquire, FromRow, PgConnection, PgPool};
@@ -16,7 +16,8 @@ use uuid::Uuid;
 
 use crate::auth::KeyKind;
 use crate::error::{ApiError, ApiResult, is_unique_violation};
-use crate::purchases::{customer_purchases, load_mapping};
+use crate::outbox;
+use crate::purchases::{PURCHASE_COLUMNS, PurchaseRow, customer_purchases, load_mapping};
 
 /// A purchase as exposed by the API.
 #[derive(Debug, Clone, Serialize)]
@@ -372,7 +373,18 @@ pub async fn log_in(
         LoginPlan::AttachAlias(id) => add_alias(&mut tx, project, id, new)
             .await
             .map(|()| (id, true)),
-        LoginPlan::Merge { from, into } => merge(&mut tx, from, into).await.map(|()| (into, false)),
+        LoginPlan::Merge { from, into } => match merge(&mut tx, from, into).await {
+            Ok(moved) => {
+                let now = Utc::now();
+                for row in moved {
+                    let (event, purchase) = (EventType::Transfer, row.snapshot()?);
+                    outbox::enqueue(&mut tx, project, event, into, &purchase, Some(from), now)
+                        .await?;
+                }
+                Ok((into, false))
+            }
+            Err(e) => Err(e),
+        },
         LoginPlan::Switch { target: Some(id) } => Ok((id, false)),
         LoginPlan::Switch { target: None } => {
             create(&mut tx, project, new).await.map(|id| (id, true))
@@ -390,16 +402,22 @@ pub async fn log_in(
     }
 }
 
-/// Moves everything owned by `from` to `into` and deletes `from`.
+/// Moves everything owned by `from` to `into` and deletes `from`. Returns the moved purchases.
 async fn merge(
     conn: &mut PgConnection,
     from: CustomerId,
     into: CustomerId,
-) -> Result<(), sqlx::Error> {
+) -> Result<Vec<PurchaseRow>, sqlx::Error> {
+    let moved = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE purchases SET customer_id = $2 WHERE customer_id = $1 RETURNING {PURCHASE_COLUMNS}"
+    )))
+    .bind(from.0)
+    .bind(into.0)
+    .fetch_all(&mut *conn)
+    .await?;
     for table in [
         "customer_aliases",
         "account_tokens",
-        "purchases",
         "purchase_history",
         "promotional_grants",
         "outbox",
@@ -416,7 +434,7 @@ async fn merge(
         .bind(from.0)
         .execute(conn)
         .await?;
-    Ok(())
+    Ok(moved)
 }
 
 /// GDPR erasure: hard-deletes the customer, aliases, account tokens, purchases,
