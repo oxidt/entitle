@@ -755,7 +755,7 @@ async fn data_table(
         <details class="table-view">
             <summary>"Show data table"</summary>
             <div class="table-scroll">
-                <table>
+                <table class="table table-sm table-polished">
                     <thead>
                         <tr>
                             <th>"Period"</th>
@@ -1179,7 +1179,7 @@ async fn activity_feed(cx: &Cx, project: &Project, env: Environment) -> Result<i
                         </p>
                     } else {
                         <div class="table-scroll">
-                            <table>
+                            <table class="table table-sm table-polished">
                                 <thead>
                                     <tr>
                                         <th>"Recorded"</th>

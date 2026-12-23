@@ -150,7 +150,7 @@ pub async fn status_badge(cx: &Cx, status: &str) -> Result<impl View> {
         _ => "",
     };
     Ok(view! {
-        <span class=(format!("badge badge-sm badge-soft status {tone}"))>
+        <span class=(format!("badge badge-sm badge-soft state {tone}"))>
             (status.replace('_', " "))
         </span>
     })
