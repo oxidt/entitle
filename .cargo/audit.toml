@@ -1,6 +1,0 @@
-[advisories]
-ignore = [
-    # libsqlite3-sys: only in Cargo.lock because sqlx lists it. The `sqlite` feature is off,
-    # so it is never compiled. Remove once sqlx allows >= 0.39.
-    "RUSTSEC-2026-0459",
-]
