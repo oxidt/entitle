@@ -5,7 +5,9 @@ use clap::Parser;
 use entitle_server::cli::{Cli, Command, RotateArgs, run_admin};
 use entitle_server::config::Config;
 use entitle_server::rate_limit::SdkBudget;
-use entitle_server::{Adapters, AppState, Cipher, MIGRATOR, fx, outbox, recheck, rotate, router};
+use entitle_server::{
+    Adapters, AppState, Cipher, MIGRATOR, cleanup, fx, outbox, recheck, rotate, router,
+};
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -75,6 +77,7 @@ async fn serve() -> anyhow::Result<()> {
         shutdown_rx.clone(),
     ));
     let fx_worker = tokio::spawn(fx::run_worker(db.clone(), shutdown_rx.clone()));
+    let cleanup_worker = tokio::spawn(cleanup::run_worker(db.clone(), shutdown_rx.clone()));
     let adapters = Adapters::real();
     let recheck_worker = tokio::spawn(recheck::run_worker(
         db.clone(),
@@ -108,6 +111,7 @@ async fn serve() -> anyhow::Result<()> {
     worker.await?;
     fx_worker.await?;
     recheck_worker.await?;
+    cleanup_worker.await?;
     tracing::info!("shut down cleanly");
     Ok(())
 }

@@ -29,8 +29,8 @@ cargo test -p entitle-server --lib export_bindings    # regenerate sdk/js/src/ge
   (+ `CheckoutAdapter` for Creem). No DB access. Contract: `docs/adapters.md`.
 - `crates/entitle-server` — binary `entitle`: config, auth, routes (`routes/{admin,sdk,webhooks}.rs`),
   persistence (`purchases.rs`, `customers.rs`), outbox worker (`outbox.rs`), ECB rate worker (`fx.rs`),
-  check of lapsed subscriptions with the store (`recheck.rs`), crypto, adapter wiring
-  (`adapters.rs`). Migrations in `crates/entitle-server/migrations`, embedded and run on startup.
+  check of lapsed subscriptions with the store (`recheck.rs`), deletion of old outbox and store
+  event rows (`cleanup.rs`), crypto, adapter wiring (`adapters.rs`). Migrations in `crates/entitle-server/migrations`, embedded and run on startup.
   Dashboard (`dashboard/`): Topcoat pages at `/dashboard`, signed in with the admin token via a
   signed HttpOnly cookie. Reads use the admin routes' functions, setup writes call the admin API
   in-process (`dashboard/api.rs`); charts are uPlot (`assets/dashboard/chart.js`). After a build,

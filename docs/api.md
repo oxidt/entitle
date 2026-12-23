@@ -474,6 +474,7 @@ longer resolves).
 
   `next_attempt_at` is set for pending deliveries only. A delivery is `failed`
   after 15 attempts (backoff 30 s doubling, capped at 6 h: about 1.4 days).
+  Delivered ones are deleted after 30 days, failed ones 90 days after the last attempt.
 - `POST …/webhooks/deliveries/{delivery_id}/retry` → `204`: due immediately.
   Pending deliveries skip their backoff; failed and delivered ones are queued
   again (a failed one gets one more attempt). 409 while it is being sent, 404
