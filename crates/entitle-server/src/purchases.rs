@@ -196,8 +196,11 @@ pub async fn apply_snapshot(
         Ownership::Assign(c) => Some(c),
         Ownership::Transfer { to, .. } => Some(to),
     };
+    let late_refund = old_state
+        .as_ref()
+        .is_some_and(|old| old.as_of > new.as_of && late_refund(old, new, source));
     let stale = old_state.as_ref().is_some_and(|old| {
-        (old.as_of > new.as_of && !late_refund(old, new, source))
+        (old.as_of > new.as_of && !late_refund)
             || (matches!(source, Source::Notification) && keeps_revocation(old, new))
     });
     if stale && ownership == Ownership::Keep {
@@ -212,6 +215,15 @@ pub async fn apply_snapshot(
 
     let current = match (&old_state, stale) {
         (Some(old), true) => old.clone(),
+        // Only the refund is news: the newer state stays, except for what it lacks.
+        (Some(old), false) if late_refund => PurchaseSnapshot {
+            status: new.status,
+            auto_renew: new.auto_renew,
+            as_of: new.as_of,
+            price: old.price.clone().or_else(|| new.price.clone()),
+            customer_ref: old.customer_ref.or(new.customer_ref),
+            ..old.clone()
+        },
         _ => new.clone(),
     };
     let purchase_id = existing.as_ref().map_or_else(Uuid::new_v4, |row| row.id);

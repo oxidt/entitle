@@ -6,7 +6,7 @@ use axum::http::{Method, StatusCode};
 use chrono::{Duration, Utc};
 use common::TestApp;
 use entitle_core::testing::sub;
-use entitle_core::{CustomerId, PurchaseKind, PurchaseSnapshot, PurchaseStatus, Store};
+use entitle_core::{CustomerId, Money, PurchaseKind, PurchaseSnapshot, PurchaseStatus, Store};
 use entitle_server::Adapters;
 use entitle_server::recheck::check_due;
 use serde_json::json;
@@ -359,6 +359,7 @@ async fn a_google_refund_reported_after_the_check_counts(db: PgPool) {
     ended.status = PurchaseStatus::Expired;
     ended.auto_renew = false;
     ended.as_of = Utc::now();
+    ended.price = None;
     app.fakes
         .google
         .fetch
@@ -368,8 +369,14 @@ async fn a_google_refund_reported_after_the_check_counts(db: PgPool) {
     assert_eq!(check(&app).await, 1);
     assert_eq!(events(&app).await, ["initial_purchase", "expiration"]);
 
+    let end = ended.expires_at.unwrap();
     ended.status = PurchaseStatus::Refunded;
     ended.as_of = Utc::now() - Duration::hours(1);
+    ended.expires_at = Some(end - Duration::days(1));
+    ended.price = Some(Money {
+        amount_minor: 499,
+        currency: "EUR".into(),
+    });
     app.notify("google", "n2", vec![ended.clone()]).await;
     assert_eq!(
         events(&app).await,
@@ -382,12 +389,49 @@ async fn a_google_refund_reported_after_the_check_counts(db: PgPool) {
             .await
             .unwrap();
     assert!((dated - ended.as_of).abs() < Duration::seconds(1));
+    // The newer state stays, and the refund adds what it lacks.
+    let (stored, price): (chrono::DateTime<Utc>, Option<i64>) =
+        sqlx::query_as("SELECT expires_at, price_amount_minor FROM purchases")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert!((stored - end).abs() < Duration::seconds(1));
+    assert_eq!(price, Some(499));
     old.as_of = Utc::now() - Duration::minutes(30);
     app.notify("google", "n3", vec![old]).await;
     assert_eq!(
         app.count("SELECT count(*) FROM purchases WHERE status = 'refunded'")
             .await,
         1
+    );
+}
+
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn a_google_grace_extension_is_announced(db: PgPool) {
+    let (app, alice) = setup(db).await;
+    let mut grace = lapsed(alice, "token", Duration::hours(1));
+    grace.store = Store::PlayStore;
+    grace.product_id = "pro_yearly".into();
+    grace.status = PurchaseStatus::GracePeriod;
+    grace.grace_period_expires_at = grace.expires_at;
+    app.notify("google", "n1", vec![grace.clone()]).await;
+    assert_eq!(app.customer("alice").await["entitlements"], json!({}));
+
+    let mut longer = grace.clone();
+    longer.expires_at = Some(Utc::now() + Duration::days(1));
+    longer.grace_period_expires_at = longer.expires_at;
+    longer.as_of = Utc::now();
+    app.fakes
+        .google
+        .fetch
+        .lock()
+        .unwrap()
+        .insert("token".into(), vec![longer]);
+    assert_eq!(check(&app).await, 1);
+    assert!(app.customer("alice").await["entitlements"]["pro"].is_object());
+    assert_eq!(
+        events(&app).await,
+        ["billing_issue", "initial_purchase", "resume"]
     );
 }
 
