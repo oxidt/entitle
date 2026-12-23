@@ -208,7 +208,7 @@ Rules (RevenueCat-like):
 | Current customer | `new_app_user_id` | Result |
 |---|---|---|
 | anonymous | unknown | `new_app_user_id` becomes an alias of the current customer |
-| anonymous | belongs to another customer | the anonymous customer is **merged into** that customer (aliases, account tokens, purchases, grants move; anonymous customer is deleted) |
+| anonymous | belongs to another customer | the anonymous customer is **merged into** that customer (aliases, account tokens, purchases, grants move; anonymous customer is deleted). Sends a `transfer` webhook event per moved purchase |
 | identified | anything | no merge; switches to `new_app_user_id`, creating it if unknown |
 | already the same customer | – | no-op |
 
@@ -568,7 +568,8 @@ change). Definitions:
   (including trial conversions), dated by when the store reported it.
   `transactions` counts them (also when a price is unknown or unconvertible).
   Product changes are not counted as charges. `refunded_minor`: the price of every
-  refunded or revoked purchase, dated by the refund. States seeded when recording
+  refunded or revoked purchase, dated by the refund (a later reversal is not
+  subtracted). States seeded when recording
   began are never revenue. Known limitation: after a GDPR erasure, a later store
   notification re-creates the purchase and records another initial purchase.
 - `new_customers`: customers created (first use of an app user id) in the bucket,
@@ -734,8 +735,13 @@ Event `type`s:
 | `expiration` | the subscription expired |
 | `billing_issue` | entered grace period / billing retry |
 | `refund` | refunded or revoked (see `purchase.status`). Partial refunds and refunds of an earlier subscription period keep access and send no event |
-| `product_change` | the subscription switched product |
-| `transfer` | a restore moved the purchase to another customer |
+| `refund_reversed` | a refund or dispute was reversed: access is back |
+| `pause` | the subscription was paused: no access until `resume` or `renewal` |
+| `resume` | access is back without a new paid period, e.g. a pause ended. If a new period was paid, `renewal` is sent instead |
+| `product_change` | the subscription switched product, also when that ends a pause or follows a refund |
+| `transfer` | a restore or a login (merge of an anonymous customer) moved the purchase to another customer; one event per purchase |
+
+New types may be added: ignore the ones you do not know.
 
 Verify: compute `hex(HMAC-SHA256(secret, "{t}.{raw body}"))`, compare it with `v1`
 in constant time and reject old `t` (e.g. more than 5 minutes).

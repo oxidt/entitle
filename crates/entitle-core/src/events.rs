@@ -19,8 +19,14 @@ pub enum EventType {
     BillingIssue,
     /// Refunded or revoked; check `purchase.status` to tell them apart.
     Refund,
+    /// A refund or dispute was reversed: access is back.
+    RefundReversed,
+    /// Paused: no access until it resumes.
+    Pause,
+    /// Access is back without a new paid period (which is a `Renewal`), e.g. after a pause.
+    Resume,
     ProductChange,
-    /// A purchase moved to another customer after a restore.
+    /// A purchase moved to another customer after a restore or a login.
     Transfer,
 }
 
@@ -34,6 +40,9 @@ impl EventType {
             EventType::Expiration => "expiration",
             EventType::BillingIssue => "billing_issue",
             EventType::Refund => "refund",
+            EventType::RefundReversed => "refund_reversed",
+            EventType::Pause => "pause",
+            EventType::Resume => "resume",
             EventType::ProductChange => "product_change",
             EventType::Transfer => "transfer",
         }
@@ -101,10 +110,20 @@ pub fn diff_events(old: Option<&PurchaseSnapshot>, new: &PurchaseSnapshot) -> Ve
         && new.store_transaction_id == old.store_transaction_id;
     if extended && !product_changed && has_access(new.status) && !grace_extension {
         v.push(EventType::Renewal);
+    } else if !product_changed && has_access(new.status) && !has_access(old.status) {
+        // Not a renewal: that would count as revenue.
+        v.push(if old.status.is_revoked() {
+            EventType::RefundReversed
+        } else {
+            EventType::Resume
+        });
     }
     match (will_renew(old), will_renew(new)) {
         (true, false) if new.status != PurchaseStatus::Expired => v.push(EventType::Cancellation),
-        (false, true) if has_access(new.status) => v.push(EventType::Uncancellation),
+        // A refund turns auto-renew off without a `Cancellation`.
+        (false, true) if has_access(new.status) && !old.status.is_revoked() => {
+            v.push(EventType::Uncancellation)
+        }
         _ => {}
     }
     if billing_problem(new.status) && !billing_problem(old.status) {
@@ -112,6 +131,9 @@ pub fn diff_events(old: Option<&PurchaseSnapshot>, new: &PurchaseSnapshot) -> Ve
     }
     if new.status == PurchaseStatus::Expired && old.status != PurchaseStatus::Expired {
         v.push(EventType::Expiration);
+    }
+    if new.status == PurchaseStatus::Paused && old.status != PurchaseStatus::Paused {
+        v.push(EventType::Pause);
     }
     v
 }
@@ -218,6 +240,105 @@ mod tests {
         let mut revoked = base();
         revoked.status = PurchaseStatus::Revoked;
         assert_eq!(diff_events(Some(&base()), &revoked), vec![Refund]);
+    }
+
+    #[test]
+    fn refund_reversal() {
+        for status in [PurchaseStatus::Refunded, PurchaseStatus::Revoked] {
+            for auto_renew in [true, false] {
+                let mut refunded = base();
+                refunded.status = status;
+                refunded.auto_renew = auto_renew;
+                assert_eq!(diff_events(Some(&refunded), &base()), vec![RefundReversed]);
+                // A later period was paid instead.
+                let mut renewed = base();
+                renewed.expires_at = Some(at(60));
+                assert_eq!(diff_events(Some(&refunded), &renewed), vec![Renewal]);
+            }
+        }
+        let mut lifetime = base();
+        lifetime.kind = PurchaseKind::OneTime;
+        lifetime.expires_at = None;
+        lifetime.auto_renew = false;
+        let mut refunded = lifetime.clone();
+        refunded.status = PurchaseStatus::Refunded;
+        assert_eq!(
+            diff_events(Some(&refunded), &lifetime),
+            vec![RefundReversed]
+        );
+    }
+
+    #[test]
+    fn pause_and_resume() {
+        let mut paused = base();
+        paused.status = PurchaseStatus::Paused;
+        assert_eq!(diff_events(Some(&base()), &paused), vec![Pause]);
+        assert!(diff_events(Some(&paused), &paused).is_empty());
+        assert_eq!(diff_events(Some(&paused), &base()), vec![Resume]);
+        // A new period was paid.
+        let mut renewed = base();
+        renewed.expires_at = Some(at(60));
+        assert_eq!(diff_events(Some(&paused), &renewed), vec![Renewal]);
+    }
+
+    #[test]
+    fn buying_another_plan_is_only_a_product_change() {
+        for status in [
+            PurchaseStatus::Refunded,
+            PurchaseStatus::Paused,
+            PurchaseStatus::Expired,
+        ] {
+            let mut old = base();
+            old.status = status;
+            // Also when the new plan ends before the old one would have.
+            for days in [20, 365] {
+                let mut other = base();
+                other.product_id = "other_plan".into();
+                other.store_transaction_id = "t2".into();
+                other.expires_at = Some(at(days));
+                assert_eq!(diff_events(Some(&old), &other), vec![ProductChange]);
+            }
+        }
+    }
+
+    /// No status change may give or take access silently.
+    #[test]
+    fn every_change_of_access_is_announced() {
+        use PurchaseStatus::*;
+        let all = [
+            Active,
+            Cancelled,
+            GracePeriod,
+            BillingRetry,
+            Paused,
+            Expired,
+            Refunded,
+            Revoked,
+        ];
+        for (from, to) in all.iter().flat_map(|f| all.iter().map(move |t| (*f, *t))) {
+            for auto_renew in [(true, true), (true, false), (false, true), (false, false)] {
+                let (mut old, mut new) = (base(), base());
+                (old.status, new.status) = (from, to);
+                (old.auto_renew, new.auto_renew) = auto_renew;
+                let events = diff_events(Some(&old), &new);
+                match (has_access(from), has_access(to)) {
+                    // The end of the grace period was part of the first `billing_issue`.
+                    (true, false) if (from, to) == (GracePeriod, BillingRetry) => {}
+                    (true, false) => assert!(
+                        events.iter().any(|e| matches!(
+                            e,
+                            Pause | Expiration | Refund | EventType::BillingIssue
+                        )),
+                        "{from:?} -> {to:?}: {events:?}"
+                    ),
+                    (false, true) => assert!(
+                        events.iter().any(|e| matches!(e, Resume | RefundReversed)),
+                        "{from:?} -> {to:?}: {events:?}"
+                    ),
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]

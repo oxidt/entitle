@@ -372,7 +372,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Newest purchase events (purchases, renewals, cancellations, refunds, expirations) recorded from the stores, optionally for one customer or environment.",
+        description = "Newest purchase events (purchases, renewals, cancellations, pauses, refunds, expirations) recorded from the stores, optionally for one customer or environment.",
         annotations(read_only_hint = true)
     )]
     async fn list_activity(

@@ -760,3 +760,69 @@ async fn creem_notifications_lift_a_revocation_only_with_a_new_period(db: PgPool
     assert_eq!(status, StatusCode::OK, "{info}");
     assert!(info["entitlements"]["pro"].is_object(), "{info}");
 }
+
+#[sqlx::test(migrator = "entitle_server::MIGRATOR")]
+async fn pauses_and_reversed_refunds_are_announced(db: PgPool) {
+    let app = TestApp::new(db).await;
+    with_endpoint(&app).await;
+    let alice = cid(&app.customer("alice").await);
+    let now = Utc::now();
+    use PurchaseStatus::*;
+
+    let creem = |status, minutes_ago| {
+        let mut s = sub(
+            Store::Creem,
+            "prod_pro",
+            now - Duration::days(1),
+            Some(now + Duration::days(29)),
+        );
+        s.customer_ref = Some(alice);
+        s.status = status;
+        s.as_of = now - Duration::minutes(minutes_ago);
+        s
+    };
+    for (id, status, minutes_ago, access) in [
+        ("c1", Active, 60, true),
+        ("c2", Paused, 50, false),
+        ("c3", Active, 40, true),
+    ] {
+        app.notify("creem", id, vec![creem(status, minutes_ago)])
+            .await;
+        let info = app.customer("alice").await;
+        assert_eq!(info["entitlements"]["pro"].is_object(), access, "{id}");
+    }
+    // Ends the subscription, so that only the lifetime purchase grants access.
+    app.notify("creem", "c4", vec![creem(Expired, 35)]).await;
+
+    let lifetime = |status, minutes_ago| {
+        let mut s = apple(Some(alice), now, now - Duration::minutes(minutes_ago));
+        s.kind = PurchaseKind::OneTime;
+        s.expires_at = None;
+        s.auto_renew = false;
+        s.status = status;
+        s
+    };
+    for (id, status, minutes_ago, access) in [
+        ("a1", Active, 30, true),
+        ("a2", Refunded, 20, false),
+        ("a3", Active, 10, true),
+    ] {
+        app.notify("apple", id, vec![lifetime(status, minutes_ago)])
+            .await;
+        let info = app.customer("alice").await;
+        assert_eq!(info["entitlements"]["pro"].is_object(), access, "{id}");
+    }
+
+    assert_eq!(
+        events(&app).await,
+        [
+            "initial_purchase",
+            "pause",
+            "resume",
+            "expiration",
+            "initial_purchase",
+            "refund",
+            "refund_reversed"
+        ]
+    );
+}
