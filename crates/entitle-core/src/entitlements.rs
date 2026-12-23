@@ -85,12 +85,12 @@ pub struct ActiveEntitlement {
 
 /// Until when a purchase grants access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum AccessUntil {
+pub(crate) enum AccessUntil {
     At(DateTime<Utc>),
     Forever,
 }
 
-fn access_until(p: &PurchaseSnapshot, now: DateTime<Utc>) -> Option<AccessUntil> {
+pub(crate) fn access_until(p: &PurchaseSnapshot, now: DateTime<Utc>) -> Option<AccessUntil> {
     let until = match p.status {
         PurchaseStatus::Refunded
         | PurchaseStatus::Revoked

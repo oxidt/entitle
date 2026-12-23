@@ -6,6 +6,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::entitlements::access_until;
 use crate::model::{PurchaseKind, PurchaseSnapshot, PurchaseStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,7 +24,8 @@ pub enum EventType {
     RefundReversed,
     /// Paused: no access until it resumes.
     Pause,
-    /// Access is back without a new paid period (which is a `Renewal`), e.g. after a pause.
+    /// Access is back or lasts longer without a new paid period (which is a `Renewal`):
+    /// a pause ended, or the store extended a grace period.
     Resume,
     ProductChange,
     /// A purchase moved to another customer after a restore or a login.
@@ -111,15 +113,17 @@ pub fn diff_events(old: Option<&PurchaseSnapshot>, new: &PurchaseSnapshot) -> Ve
     // Google extends the expiry during a grace period, without a new paid order.
     let grace_extension = new.status == PurchaseStatus::GracePeriod
         && new.store_transaction_id == old.store_transaction_id;
+    let billing_issue = billing_problem(new.status) && !billing_problem(old.status);
     if extended && !product_changed && has_access(new.status) && !grace_extension {
         v.push(EventType::Renewal);
-    } else if !product_changed && has_access(new.status) && !has_access(old.status) {
+    } else if !product_changed && access_until(new, new.as_of) > access_until(old, new.as_of) {
         // Not a renewal: that would count as revenue.
-        v.push(if old.status.is_revoked() {
-            EventType::RefundReversed
-        } else {
-            EventType::Resume
-        });
+        if old.status.is_revoked() {
+            v.push(EventType::RefundReversed);
+        } else if !(billing_issue && has_access(old.status)) {
+            // A failed renewal goes on as a grace period: that is only the billing issue.
+            v.push(EventType::Resume);
+        }
     }
     match (will_renew(old), will_renew(new)) {
         (true, false) if new.status != PurchaseStatus::Expired => v.push(EventType::Cancellation),
@@ -129,7 +133,7 @@ pub fn diff_events(old: Option<&PurchaseSnapshot>, new: &PurchaseSnapshot) -> Ve
         }
         _ => {}
     }
-    if billing_problem(new.status) && !billing_problem(old.status) {
+    if billing_issue {
         v.push(EventType::BillingIssue);
     }
     if new.status == PurchaseStatus::Expired && old.status != PurchaseStatus::Expired {
@@ -180,7 +184,11 @@ mod tests {
         assert_eq!(diff_events(Some(&base()), &grace), vec![BillingIssue]);
         let mut longer = grace.clone();
         longer.expires_at = Some(at(33));
-        assert!(diff_events(Some(&grace), &longer).is_empty());
+        assert_eq!(diff_events(Some(&grace), &longer), vec![Resume]);
+        assert!(diff_events(Some(&longer), &longer).is_empty());
+        // Also when it is noticed only after the old deadline.
+        longer.as_of = at(32);
+        assert_eq!(diff_events(Some(&grace), &longer), vec![Resume]);
         let mut paid = base();
         paid.expires_at = Some(at(60));
         assert_eq!(diff_events(Some(&longer), &paid), vec![Renewal]);
@@ -282,6 +290,30 @@ mod tests {
         let mut renewed = base();
         renewed.expires_at = Some(at(60));
         assert_eq!(diff_events(Some(&paused), &renewed), vec![Renewal]);
+    }
+
+    #[test]
+    fn access_that_is_over_does_not_come_back() {
+        for status in [
+            PurchaseStatus::Paused,
+            PurchaseStatus::Refunded,
+            PurchaseStatus::Expired,
+        ] {
+            let mut old = base();
+            old.status = status;
+            let mut new = base();
+            new.as_of = at(31);
+            assert!(diff_events(Some(&old), &new).is_empty(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_payment_after_the_period_is_only_a_billing_issue() {
+        let mut grace = base();
+        grace.status = PurchaseStatus::GracePeriod;
+        grace.grace_period_expires_at = Some(at(37));
+        grace.as_of = at(31);
+        assert_eq!(diff_events(Some(&base()), &grace), vec![BillingIssue]);
     }
 
     #[test]

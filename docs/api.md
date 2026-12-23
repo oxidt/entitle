@@ -737,7 +737,7 @@ Event `type`s:
 | `refund` | refunded or revoked (see `purchase.status`). Partial refunds and refunds of an earlier subscription period keep access and send no event |
 | `refund_reversed` | a refund or dispute was reversed: access is back |
 | `pause` | the subscription was paused: no access until `resume` or `renewal` |
-| `resume` | access is back without a new paid period, e.g. a pause ended. If a new period was paid, `renewal` is sent instead |
+| `resume` | access is back or lasts longer without a new paid period: a pause ended, or the store extended a grace period. If a new period was paid, `renewal` is sent instead |
 | `product_change` | the subscription switched product, also when that ends a pause or follows a refund |
 | `transfer` | a restore or a login (merge of an anonymous customer) moved the purchase to another customer; one event per purchase |
 | `alias` | an anonymous customer with purchases logged in with a new app user id, now in `customer.app_user_ids`; one event per purchase. `customer.id` stays the same |
