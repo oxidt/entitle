@@ -462,40 +462,42 @@ async fn api_keys(cx: &Cx, project: &Project, flash: &Option<Flash>) -> Result<i
             }
             error_text(error: flash_error(flash, "keys"))
             if !active.is_empty() {
-                <table class="table table-sm table-polished">
-                    <thead>
-                        <tr>
-                            <th>"Key"</th>
-                            <th>"Kind"</th>
-                            <th>"Created"</th>
-                            <th></th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        for k in &active {
+                <div class="table-scroll">
+                    <table class="table table-sm table-polished">
+                        <thead>
                             <tr>
-                                <td>
-                                    <code>
-                                        (&k.key_prefix)
-                                        "…"
-                                    </code>
-                                </td>
-                                <td>(&k.kind)</td>
-                                <td>local_time(at: k.created_at, format: "date")</td>
-                                <td class="actions">
-                                    confirm_button(
-                                        project: project,
-                                        label: "Revoke",
-                                        glyph: Some(Glyph::Ban),
-                                        question: "Apps using it stop working.",
-                                        action: "revoke_key",
-                                        fields: vec![("key_id", k.id.clone())]
-                                    )
-                                </td>
+                                <th>"Key"</th>
+                                <th>"Kind"</th>
+                                <th>"Created"</th>
+                                <th></th>
                             </tr>
-                        }
-                    </tbody>
-                </table>
+                        </thead>
+                        <tbody>
+                            for k in &active {
+                                <tr>
+                                    <td>
+                                        <code>
+                                            (&k.key_prefix)
+                                            "…"
+                                        </code>
+                                    </td>
+                                    <td>(&k.kind)</td>
+                                    <td>local_time(at: k.created_at, format: "date")</td>
+                                    <td class="actions">
+                                        confirm_button(
+                                            project: project,
+                                            label: "Revoke",
+                                            glyph: Some(Glyph::Ban),
+                                            question: "Apps using it stop working.",
+                                            action: "revoke_key",
+                                            fields: vec![("key_id", k.id.clone())]
+                                        )
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
             } else {
                 <p class="hint">"No active keys."</p>
             }
@@ -1148,26 +1150,28 @@ async fn webhooks(
             }
             error_text(error: flash_error(flash, "webhooks"))
             if !hooks.is_empty() {
-                <table class="table table-sm table-polished">
-                    <tbody>
-                        for h in &hooks {
-                            <tr>
-                                <td class="wrap">(&h.url)</td>
-                                <td>local_time(at: h.created_at, format: "date")</td>
-                                <td class="actions">
-                                    confirm_button(
-                                        project: project,
-                                        label: "Delete",
-                                        glyph: Some(Glyph::Trash),
-                                        question: "Stop sending events?",
-                                        action: "delete_webhook",
-                                        fields: vec![("webhook_id", h.id.clone())]
-                                    )
-                                </td>
-                            </tr>
-                        }
-                    </tbody>
-                </table>
+                <div class="table-scroll">
+                    <table class="table table-sm table-polished">
+                        <tbody>
+                            for h in &hooks {
+                                <tr>
+                                    <td class="wrap">(&h.url)</td>
+                                    <td>local_time(at: h.created_at, format: "date")</td>
+                                    <td class="actions">
+                                        confirm_button(
+                                            project: project,
+                                            label: "Delete",
+                                            glyph: Some(Glyph::Trash),
+                                            question: "Stop sending events?",
+                                            action: "delete_webhook",
+                                            fields: vec![("webhook_id", h.id.clone())]
+                                        )
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
             }
             <form class="row" method="post" action="/dashboard/setup/action">
                 action_fields(project: project, action: "create_webhook")
