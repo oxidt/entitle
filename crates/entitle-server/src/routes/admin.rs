@@ -1287,14 +1287,17 @@ async fn retry_delivery(
     Path((project_id, delivery_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let project = ensure_project(&state, project_id).await?;
+    // Locked, so that neither the worker nor the cleanup takes it before the update.
+    let mut tx = state.db.begin().await?;
     let row: Option<(bool,)> = sqlx::query_as(
         "SELECT o.locked_until IS NOT NULL AND o.locked_until > now()
          FROM outbox o JOIN webhook_endpoints e ON e.id = o.endpoint_id
-         WHERE o.id = $1 AND e.project_id = $2",
+         WHERE o.id = $1 AND e.project_id = $2
+         FOR UPDATE OF o",
     )
     .bind(delivery_id)
     .bind(project.0)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?;
     match row {
         None => return Err(ApiError::not_found("delivery not found")),
@@ -1308,11 +1311,12 @@ async fn retry_delivery(
     // A failed delivery keeps its attempt count, so it gets one more try.
     sqlx::query(
         "UPDATE outbox SET status = 'pending', next_attempt_at = now(), delivered_at = NULL
-         WHERE id = $1 AND (locked_until IS NULL OR locked_until <= now())",
+         WHERE id = $1",
     )
     .bind(delivery_id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
