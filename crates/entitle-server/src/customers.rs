@@ -372,23 +372,21 @@ pub async fn log_in(
         LoginPlan::AlreadyLinked(id) => Ok((id, false)),
         LoginPlan::AttachAlias(id) => match add_alias(&mut tx, project, id, new).await {
             Ok(()) => {
-                let now = Utc::now();
-                for purchase in customer_purchases(&mut tx, id).await? {
-                    let event = EventType::Alias;
-                    outbox::enqueue(&mut tx, project, event, id, &purchase, None, now).await?;
-                }
+                let purchases = customer_purchases(&mut tx, id).await?;
+                let events: Vec<_> = purchases.iter().map(|p| (EventType::Alias, p)).collect();
+                outbox::enqueue(&mut tx, project, id, &events, None, Utc::now()).await?;
                 Ok((id, true))
             }
             Err(e) => Err(e),
         },
         LoginPlan::Merge { from, into } => match merge(&mut tx, from, into).await {
             Ok(moved) => {
-                let now = Utc::now();
-                for row in moved {
-                    let (event, purchase) = (EventType::Transfer, row.snapshot()?);
-                    outbox::enqueue(&mut tx, project, event, into, &purchase, Some(from), now)
-                        .await?;
-                }
+                let purchases = moved
+                    .iter()
+                    .map(PurchaseRow::snapshot)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let events: Vec<_> = purchases.iter().map(|p| (EventType::Transfer, p)).collect();
+                outbox::enqueue(&mut tx, project, into, &events, Some(from), Utc::now()).await?;
                 Ok((into, false))
             }
             Err(e) => Err(e),

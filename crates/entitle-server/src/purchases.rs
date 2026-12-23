@@ -269,16 +269,13 @@ pub async fn apply_snapshot(
         events.push(EventType::Transfer);
         transferred_from = Some(from);
     }
-    for event in events {
-        let from = transferred_from.filter(|_| event == EventType::Transfer);
-        outbox::enqueue(conn, project, event, owner, &current, from, now).await?;
-    }
-    Ok(())
+    let events: Vec<_> = events.into_iter().map(|e| (e, &current)).collect();
+    outbox::enqueue(conn, project, owner, &events, transferred_from, now).await
 }
 
 /// Whether `new` is a Google refund that arrives after the end of the subscription was
-/// already fetched, for the order that paid for it. Google shows a refunded subscription as `expired`; only the
-/// notification tells, so it counts even if it is older.
+/// already fetched, for the order that paid for it. Google shows a refunded subscription
+/// as `expired`; only the notification tells, so it counts even if it is older.
 fn late_refund(old: &PurchaseSnapshot, new: &PurchaseSnapshot, source: Source) -> bool {
     new.store == Store::PlayStore
         && matches!(source, Source::Notification)

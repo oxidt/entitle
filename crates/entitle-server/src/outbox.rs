@@ -110,17 +110,20 @@ pub fn endpoint_secret_aad(endpoint: Uuid) -> Vec<u8> {
     format!("webhook_endpoint:{endpoint}").into_bytes()
 }
 
-/// Queues one event for every webhook endpoint of the project, inside the
-/// caller's transaction (so events exist iff the state change committed).
+/// Queues events about a customer's purchases for every webhook endpoint of the
+/// project, inside the caller's transaction (so events exist iff the state change
+/// committed). `transferred_from` is sent with [`EventType::Transfer`] only.
 pub async fn enqueue(
     conn: &mut PgConnection,
     project: ProjectId,
-    event: EventType,
     customer: CustomerId,
-    purchase: &PurchaseSnapshot,
+    events: &[(EventType, &PurchaseSnapshot)],
     transferred_from: Option<CustomerId>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
     let endpoints: Vec<(Uuid,)> =
         sqlx::query_as("SELECT id FROM webhook_endpoints WHERE project_id = $1")
             .bind(project.0)
@@ -129,38 +132,40 @@ pub async fn enqueue(
     if endpoints.is_empty() {
         return Ok(());
     }
-    let event_id = Uuid::new_v4();
-    let mut payload = serde_json::json!({
-        "id": event_id,
-        "type": event,
-        "created_at": now,
-        "project_id": project,
-        "customer": {
-            "id": customer,
-            "app_user_ids": customers::aliases(conn, customer).await?,
-        },
-        "purchase": PurchaseView::from(purchase),
-        "entitlements": customers::entitlements(conn, project, customer, now).await?,
-    });
-    if let Some(from) = transferred_from {
-        payload["transferred_from"] = serde_json::json!({ "customer_id": from });
+    // The same for all events: they are sent for one state of the customer.
+    let app_user_ids = customers::aliases(conn, customer).await?;
+    let entitlements = customers::entitlements(conn, project, customer, now).await?;
+    for &(event, purchase) in events {
+        let event_id = Uuid::new_v4();
+        let mut payload = serde_json::json!({
+            "id": event_id,
+            "type": event,
+            "created_at": now,
+            "project_id": project,
+            "customer": { "id": customer, "app_user_ids": app_user_ids },
+            "purchase": PurchaseView::from(purchase),
+            "entitlements": entitlements,
+        });
+        if let Some(from) = transferred_from.filter(|_| event == EventType::Transfer) {
+            payload["transferred_from"] = serde_json::json!({ "customer_id": from });
+        }
+        for (endpoint,) in &endpoints {
+            sqlx::query(
+                "INSERT INTO outbox (id, endpoint_id, event_id, event_type, customer_id, payload, created_at, next_attempt_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(endpoint)
+            .bind(event_id)
+            .bind(event.as_str())
+            .bind(customer.0)
+            .bind(&payload)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        }
+        tracing::info!(%project, %customer, event = %event, "queued webhook event");
     }
-    for (endpoint,) in endpoints {
-        sqlx::query(
-            "INSERT INTO outbox (id, endpoint_id, event_id, event_type, customer_id, payload, created_at, next_attempt_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(endpoint)
-        .bind(event_id)
-        .bind(event.as_str())
-        .bind(customer.0)
-        .bind(&payload)
-        .bind(now)
-        .execute(&mut *conn)
-        .await?;
-    }
-    tracing::info!(%project, %customer, event = %event, "queued webhook event");
     Ok(())
 }
 
