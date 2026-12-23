@@ -405,7 +405,7 @@ async fn project_settings(cx: &Cx, project: &Project, flash: &Option<Flash>) -> 
                         "One per line, e.g. https://example.com. Creem checkouts may only return to these.",
                     ),
                     <textarea
-                        class="textarea font-mono text-xs w-full"
+                        class="textarea font-mono text-[13px] w-full"
                         rows="3"
                         name="origins"
                     >
@@ -942,7 +942,7 @@ async fn apple_form(cx: &Cx, project: &Project) -> Result<impl View> {
             action_fields(project: project, action: "set_credentials")
             <input type="hidden" name="store" value="app_store">
             <textarea
-                class="textarea font-mono text-xs w-full"
+                class="textarea font-mono text-[13px] w-full"
                 name="private_key"
                 hidden=(true)
             ></textarea>
@@ -1020,7 +1020,7 @@ async fn google_form(cx: &Cx, project: &Project, url: &str) -> Result<impl View>
             action_fields(project: project, action: "set_credentials")
             <input type="hidden" name="store" value="play_store">
             <textarea
-                class="textarea font-mono text-xs w-full"
+                class="textarea font-mono text-[13px] w-full"
                 name="service_account_json"
                 hidden=(true)
             ></textarea>

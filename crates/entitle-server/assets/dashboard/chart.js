@@ -229,7 +229,7 @@
     const series = config.series.filter((s) => !(s.key && hidden.has(s.key)));
     const n = labels.length;
     const [lo, hi] = stackExtent(series);
-    const font = "11px system-ui, -apple-system, 'Segoe UI', sans-serif";
+    const font = "12px system-ui, -apple-system, 'Segoe UI', sans-serif";
     const hasBars = series.some((s) => s.kind === "bar");
     const axis = axisFormat(config.axis);
     const opts = {
